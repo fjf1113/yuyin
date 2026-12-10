@@ -1,105 +1,215 @@
-# Yuyin 余音
+<div align="center">
+
+<img src="docs/media/logo.png" width="96" alt="">
+
+# Yuyin
 
 **A self-hosted AI memory pendant. Your voice never leaves your home.**
 
-[中文说明](README.zh-CN.md)
+<a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0f1012?style=flat-square"></a>
+<a href="https://github.com/leemingynng-create/yuyin/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/leemingynng-create/yuyin/ci.yml?branch=main&style=flat-square&label=CI"></a>
+<img alt="iPhone, iOS 17+" src="https://img.shields.io/badge/iPhone-iOS%2017%2B-0f1012?style=flat-square&logo=apple">
+<img alt="Server: macOS or Linux" src="https://img.shields.io/badge/server-macOS%20%7C%20Linux-0f1012?style=flat-square">
+<a href="https://github.com/BasedHardware/omi"><img alt="Hardware: Omi DevKit 1" src="https://img.shields.io/badge/hardware-Omi%20DevKit%201-0f1012?style=flat-square"></a>
+
+[Quick start](#quick-start) · [What you need](#what-you-need) · [Build log](https://mingyang.dev/personal-ai-agent-1-hardware/) · [FAQ](#faq) · [Discussions](https://github.com/leemingynng-create/yuyin/discussions) · [中文](README.zh-CN.md)
+
+<br>
+
+<img src="docs/media/demo-en.gif" width="240" alt="Yuyin on iPhone: the Device, Today, Summary and Settings tabs">
+<img src="docs/media/en-today.jpg" width="240" alt="Today: a narrative timeline with a real quote, what went well and what could improve">
+<img src="docs/media/en-summary.jpg" width="240" alt="Summary: up to three insights, and sparks that expire unless saved">
+
+<sub>The app's built-in demo day. People and events are made up; nothing here is a real recording.</sub>
+
+</div>
+
+Yuyin (余音, "the sound that lingers") turns a small open-hardware pendant into an all-day recorder for your own life. It listens, your iPhone relays the audio to **a computer in your home**, and that computer transcribes it locally, works out who was speaking and, only if you want, asks an AI to turn the day into a short story: what you did, where the stress was, what went well, and the ideas you said out loud.
+
+> [!NOTE]
+> A one-person project in active development. My own pendant runs on it, and it still has rough edges. If you build one and get stuck, [open a build-help issue](https://github.com/leemingynng-create/yuyin/issues/new?template=build_help.yml). Every report makes this guide better.
+
+## Features
+
+- **Local first.** Speech-to-text, speaker recognition and sound tagging run on your own Mac or Linux box (Qwen3-ASR and SenseVoice through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)). No account, no cloud.
+- **AI is optional, and yours to choose.** None, your Claude API key, the Claude Code you're already logged into, or any OpenAI-compatible endpoint, including a fully offline [Ollama](https://ollama.com).
+- **An encrypted pendant.** The firmware adds Bluetooth LE Secure Connections and "one pendant, one phone", so a stranger nearby can't connect to it and listen in.
+- **Honest about gaps.** Today shows where nothing was recorded instead of guessing, and X-Ray shows the coverage and quotes behind each summary.
+- **Context, not just words.** Place, walking or driving, calendar titles and Apple Watch heart rate are lined up with what was said, to split the day into scenes.
+- **English and 简体中文.** The app follows your iPhone, or pick one in Settings → Language. The server writes AI text in the language you choose.
+
+## How it works
 
 <p align="center">
-  <img src="docs/media/demo-en.gif" width="240" alt="Yuyin on iPhone: the Device, Today, Summary and Settings tabs">
-  <img src="docs/media/en-today.jpg" width="240" alt="Today: a narrative timeline with a real quote, what went well and what could improve">
-  <img src="docs/media/en-summary.jpg" width="240" alt="Summary: up to three insights, and sparks that expire unless saved">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/architecture-en-dark.svg">
+    <img src="docs/media/architecture-en-light.svg" width="480" alt="Pendant, over encrypted Bluetooth, to the iPhone app; over HTTPS to the home server and speech service in your home; optionally, finished text only, to an AI of your choice">
+  </picture>
 </p>
-<p align="center"><sub>The app's built-in demo day. People and events are made up; nothing here is a real recording.</sub></p>
 
-Yuyin turns a small open-hardware pendant into an all-day personal recorder: it listens, your iPhone relays the audio to **your own computer**, which transcribes it locally, tells you who was speaking, and (optionally) asks an AI to turn the day into a short narrative — what you did, where the stress was, what went well, and the ideas you said out loud.
+The pendant streams Opus audio to your phone. The phone keeps every chunk on disk until your server confirms it, so nothing is lost while you're out of range. At home, the server splits speech into sentences, the speech service transcribes them and recognizes the voices you've taught it, and the day is assembled into scenes. Only finished text ever goes to an AI, and only if you set one up.
 
-- **Local first.** Speech-to-text, speaker recognition and sound classification run on your Mac/Linux box (Qwen3-ASR + SenseVoice via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)). No cloud account.
-- **AI is optional and yours to choose.** None, your own Claude API key, the Claude Code app you're logged into, or any OpenAI-compatible endpoint (including a local Ollama model).
-- **Encrypted pendant.** The firmware adds Bluetooth LE Secure Connections and "one pendant, one phone": a nearby stranger can't connect to it and listen in.
-- **Bilingual.** The app follows your iPhone language (English / 简体中文); the server writes AI text in the language you pick.
+## What you need
 
-| Device | Today | Summary | Settings |
-|---|---|---|---|
-| 3D pendant, battery, today's pulse curve, 14-day focus windows | Narrative timeline: what happened, a real quote, went well / could improve, honest gaps | ≤ 3 insights, sparks that expire in 48 h unless saved, Ask AI | Pipeline monitor, rescue pool, data sources, voice, engine |
+<p align="center">
+  <img src="docs/media/pendant-real.jpg" width="380" alt="The real pendant with the lid off: XIAO board on top, battery underneath, a slide switch on the side">
+  <img src="docs/media/pendant-render.jpg" width="380" alt="Exploded view of the same parts: case, XIAO nRF52840 Sense, slide switch, 250 mAh LiPo battery">
+</p>
+<p align="center"><sub>Left: my pendant with the lid off. Right: a render of the same parts.</sub></p>
 
-## How it fits together
-
-```
- pendant ──BLE (encrypted Opus)──▶ iPhone app ──HTTP(S)──▶ your computer
- (XIAO nRF52840)                    queues, uploads,        server/  decode · split · store · API · dashboard
-                                    location, Watch HR      asr/     Qwen3-ASR · SenseVoice · speakers · sound tags
-                                                            (optional) AI provider for summaries
-```
+| | What | Notes |
+|---|---|---|
+| **Pendant** | An [Omi DevKit 1](https://github.com/BasedHardware/omi), or build one: Seeed Studio **XIAO nRF52840 Sense**, a 3.7 V LiPo (~250 mAh), a slide switch and a 3D-printed case | It must be the *Sense* board, which has the microphone. A little soldering on the battery leads. [Parts and assembly →](hardware/README.md) |
+| **Home computer** | A Mac (Apple Silicon recommended) or a Linux box that stays on | About 1.3 GB of models, downloaded once; fully offline after that. |
+| **iPhone** | iOS 17 or later, and a Mac with Xcode to install the app | A free Apple ID is enough to sign it. |
+| Optional | An Apple Watch; an AI provider | Heart rate and sleep; the narrative, insights and sparks. |
 
 ## Quick start
 
-You need: a Mac (Apple Silicon recommended) or a Linux box that stays on, an iPhone (iOS 17+), Xcode, and the pendant hardware.
-
-**1. Home server** (one command, ~10 minutes, downloads ~1.3 GB of models once)
+**1. Home server.** One command, about 10 minutes.
 
 ```sh
 git clone https://github.com/leemingynng-create/yuyin && cd yuyin
 ./setup.sh
 ```
 
-On a fresh Debian/Ubuntu, install the basics first: `sudo apt install -y git python3-venv libopus0 bzip2 curl`.
+It asks a few questions (language, where to keep data, whether to use AI), installs two background services and finishes by printing a **pairing QR code**. On a fresh Debian or Ubuntu, install the basics first: `sudo apt install -y git python3-venv libopus0 bzip2 curl`.
 
-It asks a few questions (language, where to store data, whether to use AI), installs two background services, and ends by printing a **pairing QR code**.
-
-**2. iPhone app** (builds with your own Apple ID — a free one works)
+**2. iPhone app.** Builds with your own Apple ID.
 
 ```sh
 cd app/ios && ./configure.sh     # finds your Apple team, writes a private config, opens Xcode
 ```
 
-Pick your iPhone in Xcode, press ▶. Then scan the QR code from step 1 with the iPhone camera → "Open in Yuyin". Done.
+Pick your iPhone in Xcode and press ▶. Then scan the QR code from step 1 with the iPhone camera and tap "Open in Yuyin".
 
-**3. Pendant** — buy or build an Omi DevKit 1 (Seeed XIAO nRF52840 Sense + small LiPo + case), then flash `firmware/prebuilt/yuyin-1.0.4-yy3.uf2`. See [hardware/](hardware/README.md) and [firmware/](firmware/README.md). Open the app, it finds the pendant, iOS asks to pair once.
+**3. Pendant.** Flash `firmware/prebuilt/yuyin-1.0.4-yy3.uf2` (double-tap the reset button, then drag the file onto the `XIAO-SENSE` drive). Open the app: it finds the pendant and iOS asks to pair once. Details in [firmware/](firmware/README.md).
 
-No pendant yet? Launch the app and long-press **Today** for 1 s to see demo data, or feed a WAV file to your server with `tools/phone_sim.py --wav file.wav`.
+**No pendant yet?** Long-press the title on **Today** for one second to load the demo day, or send a WAV file through your server with `.venv/bin/python tools/phone_sim.py --wav file.wav`.
 
 ## AI options
 
-Set during `./setup.sh`, stored in `server/.env` (never committed):
+Chosen during `./setup.sh` and stored in `server/.env`, which is never committed.
 
 | `YUYIN_LLM_PROVIDER` | What you need | Notes |
 |---|---|---|
-| `none` (default) | nothing | Transcripts, timeline, speakers, coverage — no summaries/sparks/insights |
-| `anthropic` | `ANTHROPIC_API_KEY` | Claude API, model `YUYIN_LLM_MODEL` (default `claude-opus-5-5`) |
-| `claude-cli` | Claude Code installed and logged in | Uses `claude -p` with your existing subscription |
-| `openai` | `YUYIN_LLM_URL`, `YUYIN_LLM_KEY`, `YUYIN_LLM_MODEL` | Any OpenAI-compatible API — OpenAI, DeepSeek, or a local Ollama (fully offline) |
+| `none` (default) | nothing | Transcripts, timeline, speakers and coverage. No narrative, sparks or insights. |
+| `anthropic` | `ANTHROPIC_API_KEY` | Claude API, model `YUYIN_LLM_MODEL` (default `claude-opus-5-5`). |
+| `claude-cli` | Claude Code, installed and logged in | Runs `claude -p` on your existing subscription. |
+| `openai` | `YUYIN_LLM_URL`, `YUYIN_LLM_KEY`, `YUYIN_LLM_MODEL` | Any OpenAI-compatible API: OpenAI, DeepSeek, or a local Ollama for fully offline use. |
 
-Only transcribed **text** of finished segments is sent to the provider you choose; audio never leaves your machine.
+Only the transcribed **text** of finished segments goes to the provider you pick. Audio never leaves your machine.
 
-## Using it away from home
+<details>
+<summary><b>Using it away from home</b></summary>
 
-The phone keeps recording and uploads when it can reach the server. To upload from anywhere, put the server behind [Tailscale](https://tailscale.com) or a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/), then add that address:
-`.venv/bin/python server/yuyin_server.py pair https://your-address` (the app keeps a list and picks whichever answers).
+<br>
 
-## Privacy & security
+The phone keeps recording and uploads whenever it can reach the server. To upload from anywhere, put the server behind [Tailscale](https://tailscale.com) or a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/), then add that address:
 
-- Audio, transcripts, location and heart rate live in your data folder (default `~/yuyin-data`, `chmod 700`). Raw audio is deleted after 30 days by default (Settings → Retention).
-- Every API call needs a per-phone token (issued by one-time pairing codes, revocable). The dashboard password is stored as a salted scrypt hash.
-- Secrets live only in git-ignored files: `server/.env`, `app/ios/Config.xcconfig`, your data folder.
-- **Recording people may require their consent where you live.** Use Yuyin responsibly; it is built for remembering your own day.
+```sh
+.venv/bin/python server/yuyin_server.py pair https://your-address
+```
 
-See [SECURITY.md](SECURITY.md) to report a vulnerability.
+The app keeps a list of addresses and uses whichever one answers.
+
+</details>
+
+## Privacy and security
+
+- Audio, transcripts, location and heart rate live in your data folder (default `~/yuyin-data`, `chmod 700`). Raw audio is deleted after 30 days by default (Settings → Keep raw audio).
+- Every API call needs a per-phone token, issued through a one-time pairing code and revocable. The dashboard password is stored as a salted scrypt hash.
+- Secrets live only in git-ignored files: `server/.env`, `app/ios/Config.xcconfig` and your data folder.
+- **Recording other people may require their consent where you live.** Yuyin is built for remembering your own day; please use it that way.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## FAQ
+
+<details>
+<summary><b>How is this different from Omi?</b></summary>
+
+<br>
+
+[Omi](https://github.com/BasedHardware/omi) is a complete platform: apps for phone and desktop, a backend, plugins. Yuyin reuses Omi's DevKit 1 hardware and firmware, and replaces the rest with a small stack you run at home: local speech-to-text, optional AI, and an app built around looking back at one day.
+
+</details>
+
+<details>
+<summary><b>Can I still use the Omi app with my pendant?</b></summary>
+
+<br>
+
+Not while it runs Yuyin's firmware, which only talks over an encrypted connection to the one phone that paired first. You can flash Omi's firmware back at any time, the same way (double-tap reset, drag the file).
+
+</details>
+
+<details>
+<summary><b>Does it work without AI?</b></summary>
+
+<br>
+
+Yes. With `YUYIN_LLM_PROVIDER=none` you get transcripts, the timeline, speakers and coverage. AI adds the narrative, insights and sparks.
+
+</details>
+
+<details>
+<summary><b>Android?</b></summary>
+
+<br>
+
+Not yet. The server speaks plain HTTP and JSON (every endpoint is listed at the top of `server/yuyin_server.py`), so an Android client would be very welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+</details>
+
+<details>
+<summary><b>Which languages does it transcribe?</b></summary>
+
+<br>
+
+Mandarin, English, and sentences that mix the two are what I use every day. Qwen3-ASR and SenseVoice support more languages, such as Cantonese, Japanese and Korean, but I haven't tested those here.
+
+</details>
+
+<details>
+<summary><b>How long does the battery last?</b></summary>
+
+<br>
+
+I haven't measured it properly yet. From the current draw, a 250 mAh cell should give one to two days of continuous listening. I'll update this once I have real numbers.
+
+</details>
+
+## Known limitations
+
+- iPhone only, and you install the app yourself with Xcode. There is no App Store or TestFlight build.
+- The web dashboard (`/admin`) is in Chinese only for now.
+- If you lose the phone that owns the pendant, unpairing needs a USB re-flash.
+- Some free Apple IDs can't sign HealthKit. Use `./configure.sh --no-health` and the app runs without Apple Watch data.
 
 ## Repository layout
 
 | Path | What |
 |---|---|
-| `setup.sh`, `scripts/` | One-command server install, model download |
-| `server/` | Home server (`yuyin_server.py`, Python/aiohttp) + web dashboard (`admin/`) |
+| `setup.sh`, `scripts/` | One-command server install, model download, privacy check |
+| `server/` | Home server (`yuyin_server.py`, Python and aiohttp) and the web dashboard (`admin/`) |
 | `asr/` | Local speech service (sherpa-onnx: Qwen3-ASR, SenseVoice, speaker ID, audio tagging) |
 | `app/ios/` | iPhone app (SwiftUI, iOS 17), generated with XcodeGen |
-| `firmware/` | Pendant firmware patch on top of Omi Friend v1.0.4 + prebuilt images |
+| `firmware/` | Pendant firmware: a patch on Omi Friend v1.0.4, plus prebuilt images |
 | `hardware/` | Parts list and assembly notes |
-| `tools/` | `phone_sim.py` (fake phone), `ble_dfu.py` (flash over Bluetooth) |
+| `tools/` | `phone_sim.py` (a fake phone for testing), `ble_dfu.py` (flash over Bluetooth) |
+
+## Contributing
+
+The most useful contribution is to build one and tell me where you got stuck. Translations, an Android client and setup notes for other Linux distributions are also very welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); questions and photos of your build go to [Discussions](https://github.com/leemingynng-create/yuyin/discussions).
+
+## Follow along
+
+I write up each step, mistakes included: [mingyang.dev](https://mingyang.dev) · [X @Mingyang_Lee_](https://x.com/Mingyang_Lee_) · [YouTube](https://www.youtube.com/@mingyangli6057)
 
 ## Credits
 
-Built on [Omi](https://github.com/BasedHardware/omi) DevKit hardware and firmware (MIT), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0), Qwen3-ASR, SenseVoice, Silero VAD, pyannote and 3D-Speaker models. See [NOTICE.md](NOTICE.md).
+Built on [Omi](https://github.com/BasedHardware/omi) DevKit hardware and firmware (MIT) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0), with the Qwen3-ASR, SenseVoice, Silero VAD, pyannote and 3D-Speaker models. See [NOTICE.md](NOTICE.md).
 
 ## License
 

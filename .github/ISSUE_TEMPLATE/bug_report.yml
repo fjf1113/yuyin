@@ -1,0 +1,51 @@
+name: Bug report · 报告问题
+description: Something that used to work, or should work, doesn't. 本该能用但不能用。
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part? 哪一部分？
+      options:
+        - iPhone app
+        - Home server (server/)
+        - Speech service (asr/)
+        - Web dashboard (/admin)
+        - Firmware
+        - setup.sh / scripts
+        - Docs
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect? 发生了什么，本该怎样？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce · 怎么复现
+      placeholder: |
+        1.
+        2.
+        3.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions · 版本
+      description: App version (Settings → About & demo), server version (first line of `doctor`), firmware version.
+      placeholder: app 0.17.4 · server 0.18 · firmware 1.0.4-yy3
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs · 日志
+      description: Server logs are in your data folder (`~/yuyin-data` by default).
+      render: shell
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy · 隐私
+      options:
+        - label: I removed tokens, addresses and personal transcripts from what I pasted. 我已删掉令牌、地址和私人转写。
+          required: true

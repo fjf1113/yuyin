@@ -4406,6 +4406,7 @@ def cli(argv):
             print("(pip install qrcode to show a QR code here / 装了 qrcode 就能在这里显示二维码)")
     elif cmd == "doctor":
         ok = lambda b: "✓" if b else "✗"
+        print(f"Yuyin server {VERSION}")
         print(f"{ok(os.path.exists(VAD_MODEL))} VAD model: {VAD_MODEL}")
         try:
             Opus()

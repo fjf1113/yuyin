@@ -1,0 +1,51 @@
+name: Build help · 制作求助
+description: Stuck while building the pendant or setting it up? 照着做卡住了？
+title: "[Build] "
+labels: ["build-help"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for building one. Every report like this makes the guide better. 中文写也可以。
+  - type: dropdown
+    id: step
+    attributes:
+      label: Where are you stuck? 卡在哪一步？
+      options:
+        - Buying parts · 买零件
+        - Soldering or assembly · 焊接或组装
+        - Flashing the firmware · 刷固件
+        - setup.sh / home server · 服务端安装
+        - Xcode / signing / installing the app · 装 App
+        - Pairing the phone with the server · 手机和服务端配对
+        - Bluetooth / the app can't find the pendant · 找不到吊坠
+        - Something else · 其他
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? 发生了什么？
+      description: What you did, what you expected, what you saw instead. Photos help a lot for hardware.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Your setup · 你的环境
+      placeholder: |
+        Home computer: macOS 15 / Ubuntu 24.04, Apple Silicon / x86
+        iPhone: iOS 18.x
+        Pendant: Omi DevKit 1 bought / self-built
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `server/yuyin_server.py doctor` (if the server is involved)
+      render: shell
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy · 隐私
+      options:
+        - label: I removed tokens, addresses and personal transcripts from what I pasted. 我已删掉令牌、地址和私人转写。
+          required: true

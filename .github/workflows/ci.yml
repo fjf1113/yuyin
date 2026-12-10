@@ -1,0 +1,53 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Python, shell and JSON
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python compiles
+        run: python -m compileall -q server asr tools
+      - name: Python errors (ruff)
+        run: pipx run ruff check --select E9,F63,F7,F82 --output-format=github server asr tools
+      - name: Shell scripts (ShellCheck)
+        run: shellcheck -S error setup.sh scripts/*.sh app/ios/configure.sh firmware/build.sh app/ios/tools/icon/*.sh
+      - name: JSON and String Catalogs parse
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          files = [p for p in pathlib.Path(".").rglob("*") if p.suffix in (".json", ".xcstrings") and ".git" not in p.parts]
+          for p in files:
+              json.loads(p.read_text(encoding="utf-8"))
+          print(f"{len(files)} files OK")
+          PY
+
+  ios:
+    name: iPhone app builds
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate the Xcode project
+        working-directory: app/ios
+        run: |
+          brew install xcodegen
+          cp Config.example.xcconfig Config.xcconfig
+          xcodegen generate
+      - name: Build for the simulator (no signing)
+        working-directory: app/ios
+        run: |
+          xcodebuild -project Yuyin.xcodeproj -scheme Yuyin -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO -quiet build

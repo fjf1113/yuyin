@@ -1,0 +1,20 @@
+name: Idea · 想法
+description: Suggest something new. 提一个新功能或改进。
+labels: ["idea"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve? 它解决什么问题？
+      description: Describe the moment in your day where you missed it.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like? 你希望怎样？
+  - type: textarea
+    id: else
+    attributes:
+      label: Anything else? 其他
+      description: Alternatives you considered, screenshots, links.

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="548" viewBox="0 0 480 548" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif">
+<rect x="40" y="16" width="400" height="66" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<text x="60" y="44" font-size="16" font-weight="600" fill="#e6edf3">吊坠</text>
+<text x="60" y="66" font-size="13" fill="#9198a1">XIAO nRF52840 Sense · 麦克风 · 电池</text>
+<line x1="120" y1="82" x2="120" y2="115" stroke="#6f9bff" stroke-width="1.6"/>
+<path d="M115 113 L120 121 L125 113" fill="none" stroke="#6f9bff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="134" y="107" font-size="12.5" fill="#9198a1">加密蓝牙 · Opus 音频</text>
+<rect x="40" y="122" width="400" height="66" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<text x="60" y="150" font-size="16" font-weight="600" fill="#e6edf3">iPhone App</text>
+<text x="60" y="172" font-size="13" fill="#9198a1">缓存音频 · 加上地点、走路坐车、心率</text>
+<line x1="120" y1="188" x2="120" y2="259" stroke="#6f9bff" stroke-width="1.6"/>
+<path d="M115 257 L120 265 L125 257" fill="none" stroke="#6f9bff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="134" y="232" font-size="12.5" fill="#9198a1">HTTP(S) · 家里 Wi-Fi、Tailscale 或隧道</text>
+<rect x="24" y="238" width="432" height="210" rx="18" fill="#6f9bff12" stroke="#6f9bff" stroke-width="1.2" stroke-opacity=".55"/>
+<text x="436" y="258" font-size="11" font-weight="600" letter-spacing="1.2" text-anchor="end" fill="#6f9bff">你家里</text>
+<rect x="40" y="266" width="400" height="66" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<text x="60" y="294" font-size="16" font-weight="600" fill="#e6edf3">家里的服务端</text>
+<text x="60" y="316" font-size="13" fill="#9198a1">存储 · 把一天分成段 · 接口 · 网页后台</text>
+<line x1="240" y1="332" x2="240" y2="356" stroke="#30363d" stroke-width="1.6"/>
+<rect x="40" y="356" width="400" height="76" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<text x="60" y="384" font-size="16" font-weight="600" fill="#e6edf3">转写服务</text>
+<text x="60" y="406" font-size="13" fill="#9198a1">Qwen3-ASR · SenseVoice · 谁在说话</text>
+<line x1="120" y1="448" x2="120" y2="467" stroke="#6e7681" stroke-width="1.6" stroke-dasharray="4 4"/>
+<path d="M115 465 L120 473 L125 465" fill="none" stroke="#6e7681" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="134" y="466" font-size="12.5" fill="#9198a1"></text>
+<text x="134" y="466" font-size="12.5" fill="#9198a1">可选 · 只发整理好的文字，不发声音</text>
+<rect x="40" y="474" width="400" height="66" rx="12" fill="#0d1117" stroke="#6e7681" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="60" y="502" font-size="16" font-weight="600" fill="#e6edf3">你选的 AI</text>
+<text x="60" y="524" font-size="13" fill="#9198a1">不用 · Claude · OpenAI 兼容 · Ollama</text>
+</svg>

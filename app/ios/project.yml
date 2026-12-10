@@ -18,8 +18,8 @@ targets:
       path: Yuyin/Info.plist
       properties:
         CFBundleDisplayName: 余音
-        CFBundleShortVersionString: "0.17.1"
-        CFBundleVersion: "41"
+        CFBundleShortVersionString: "0.17.4"
+        CFBundleVersion: "44"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)

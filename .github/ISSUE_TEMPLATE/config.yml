@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and show-and-tell
+    url: https://github.com/leemingynng-create/yuyin/discussions
+    about: Ask anything, or share photos of your build.
+  - name: Report a security vulnerability
+    url: https://github.com/leemingynng-create/yuyin/security/advisories/new
+    about: Please report vulnerabilities privately, not in a public issue.
