@@ -16,7 +16,7 @@
 
 <br>
 
-<img src="docs/media/demo-en.gif" width="240" alt="Yuyin on iPhone: the Device, Today, Summary and Settings tabs">
+<img src="docs/media/demo-en.webp" width="240" alt="Yuyin on iPhone: the Device, Today, Summary and Settings tabs">
 <img src="docs/media/en-today.jpg" width="240" alt="Today: a narrative timeline with a real quote, what went well and what could improve">
 <img src="docs/media/en-summary.jpg" width="240" alt="Summary: up to three insights, and sparks that expire unless saved">
 
