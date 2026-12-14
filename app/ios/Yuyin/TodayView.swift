@@ -218,9 +218,14 @@ struct TodayStream: View {
     private func xrayBox(_ s: DayScene) -> some View {
         let c = s.cov
         let trust = ["full": String(localized: "依据齐全"), "nopend": String(localized: "没录音 · 推测"), "nowatch": String(localized: "没心率"), "none": String(localized: "没数据")][s.trust] ?? s.trust
+        // 拆成几步：写在一个表达式里，CI 上的编译器会类型检查超时
+        let cover: String = c.map { String(localized: "吊坠 \(Int($0.audio * 100))% · 手表 \(Int($0.hr * 100))% · 手机 \(Int($0.phone * 100))%") } ?? "—"
+        let sure: String = s.judge?.sure.map { String(localized: " · 把握 \($0)") } ?? ""
+        let stress: String = s.stress.map { String(localized: " · 压力 \($0)") } ?? ""
+        let basis: String = String(localized: "[依据] \(trust)") + sure + String(localized: " · \(s.clear) 句听得清") + stress
         return VStack(alignment: .leading, spacing: 3) {
-            Text(String(localized: "[覆盖] ") + (c.map { String(localized: "吊坠 \(Int($0.audio * 100))% · 手表 \(Int($0.hr * 100))% · 手机 \(Int($0.phone * 100))%") } ?? "—"))
-            Text(String(localized: "[依据] \(trust)") + (s.judge?.sure.map { String(localized: " · 把握 \($0)") } ?? "") + String(localized: " · \(s.clear) 句听得清") + (s.stress.map { String(localized: " · 压力 \($0)") } ?? ""))
+            Text(String(localized: "[覆盖] ") + cover)
+            Text(basis)
             if let w = s.why, s.missing { Text(String(localized: "[缺口] ") + w) }
         }
         .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(V5.xray)
