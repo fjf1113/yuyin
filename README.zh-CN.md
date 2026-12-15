@@ -162,7 +162,7 @@ B 虽然是黑线，走的却是正极：电从红线到插头，过开关，再
 
 ### 3. 烧录固件
 
-要刷的是 `firmware/prebuilt/yuyin-1.0.4-yy3.uf2`：Omi 1.0.4 固件加上余音的补丁（蓝牙加密、一个吊坠只认一部手机，详见[隐私](#隐私)）。**先刷再合盖**，第一次刷要按主板上的复位键。
+要刷的是 `firmware/prebuilt/yuyin-1.0.4-yy5.uf2`：Omi 1.0.4 固件加上余音的补丁（蓝牙加密、同一时间只让一部手机连，详见[隐私](#隐私)）。**先刷再合盖**，第一次刷要按主板上的复位键。
 
 | 吊坠现在是 | 用哪种方法 | 要按键吗 |
 |---|---|---|
@@ -174,7 +174,7 @@ B 虽然是黑线，走的却是正极：电从红线到插头，过开关，再
 
 1. 用 USB-C 数据线把主板接到电脑。
 2. **快速连按两下** USB-C 口旁边的小复位键。电脑上会多出一个叫 `XIAO-SENSE` 的盘。没出现就再按一次，节奏要快；还不行就换根线。
-3. 把 `firmware/prebuilt/yuyin-1.0.4-yy3.uf2` 拖进这个盘。盘会自己消失，主板重启。macOS 可能提示「磁盘未正常推出」，不用管。
+3. 把 `firmware/prebuilt/yuyin-1.0.4-yy5.uf2` 拖进这个盘。盘会自己消失，主板重启。macOS 可能提示「磁盘未正常推出」，不用管。
 
 **B 和 C 要两个小工具**，装好服务端（[第二部分](#二软件)）之后在仓库目录里装：
 
@@ -187,12 +187,12 @@ B 虽然是黑线，走的却是正极：电从红线到插头，过开关，再
 ls /dev/cu.usbmodem*                          # 找到端口；Linux 上是 /dev/ttyACM0
 stty -f /dev/cu.usbmodemXXXX 1200             # 让它进升级模式；Linux 用 stty -F
 sleep 3
-.venv/bin/adafruit-nrfutil dfu serial --package firmware/prebuilt/yuyin-1.0.4-yy3.zip \
+.venv/bin/adafruit-nrfutil dfu serial --package firmware/prebuilt/yuyin-1.0.4-yy5.zip \
   -p /dev/cu.usbmodemXXXX -b 115200 --singlebank
 
 # C. 原厂 Omi 1.0.4：蓝牙升级，2–3 分钟
-.venv/bin/python tools/ble_dfu.py firmware/prebuilt/yuyin-1.0.4-yy3.zip --name Friend
-# 刷完拔一次 USB 或拨一次开关，否则新固件不会启动
+.venv/bin/python tools/ble_dfu.py firmware/prebuilt/yuyin-1.0.4-yy5.zip --name Friend
+# 刷完它会自己启动。以后的升级可以直接在 App 里做：设备 → 固件 → 升级
 ```
 
 **刷好了吗？** 主板的灯连上手机是蓝色，没连上是红色。App 里「添加吊坠」能看到 `Yuyin-XXXX`（后四位是它蓝牙地址的结尾），标着「可以添加 · 加密」。如果标的是「旧固件 · 没加密」，说明还是原厂固件。
@@ -440,7 +440,7 @@ sqlite3 ~/yuyin-data/yuyin.db "select datetime(t_ms/1000,'unixepoch','localtime'
 + BT_GATT_CHARACTERISTIC(&audio_characteristic_data_uuid.uuid, ..., BT_GATT_PERM_READ_ENCRYPT, ...)
 ```
 
-再加上：第一部配对的手机成为唯一的主人，别的手机一律拒绝；没加密的连接 5 秒后断开（还没有主人时 60 秒）。完整改动见 [firmware/README.md](firmware/README.md)。我只看了 1.0.4，Omi 后来的固件可能已经改了。
+再加上：同一时间只让一部手机连，连着的时候吊坠不再广播；没连着的时候别的手机可以配对（最多记 4 部）；没加密的连接 5 秒后断开（正在配对的给 60 秒）。完整改动见 [firmware/README.md](firmware/README.md)。我只看了 1.0.4，Omi 后来的固件可能已经改了。
 
 **数据在哪、留多久、谁能看**
 
@@ -459,11 +459,11 @@ sqlite3 ~/yuyin-data/yuyin.db "select datetime(t_ms/1000,'unixepoch','localtime'
 
 | 情况 | 防得住吗 | 说明 / 建议 |
 |---|---|---|
-| 旁人用蓝牙 App 连你的吊坠偷听 | **防得住** | 加密 + 只认主人 |
-| 有人在你**第一次配对**的那一刻抢先配上 | 防不住 | 这是「Just Works」配对的极限（吊坠没有屏幕和按键，没法输配对码）。第一次配对在家里做；App 里看到「已经绑定了别的手机」就重刷固件 |
+| 旁人用蓝牙 App 连你的吊坠偷听 | 部分 | 手机连着吊坠时防得住（只让一部手机连，全程加密）。手机没连着时（走远了、关了蓝牙），附近的人可以配对连上。吊坠不在身边时把开关关掉 |
+| 有人在你**第一次配对**的那一刻抢先配上 | 防不住 | 这是「Just Works」配对的极限（吊坠没有屏幕和按键，没法输配对码）。第一次配对在家里做 |
 | 同一个 Wi-Fi 里的人看你家里的上传 | 防不住 | 家里局域网内走的是 HTTP。在意的话，家里也走 Tailscale（全程加密） |
 | 出门时经 Cloudflare Tunnel 上传 | 部分 | 加密只到 Cloudflare，Cloudflare 那一端能看到内容。Tailscale 是端到端加密，更推荐 |
-| 手机丢了 | 部分 | 在电脑上作废这台手机的令牌（见下面）；吊坠要用 USB 重刷才能解绑 |
+| 手机丢了 | 部分 | 在电脑上作废这台手机的令牌（见下面）；吊坠不用解绑，新手机直接配对就能用 |
 | 别人拿到了你的电脑 | 靠系统 | 数据库没有另外加密：打开 FileVault（Mac）或全盘加密（Linux） |
 | AI 提供方 | 看你选 | `none` 或本机 Ollama：什么都不出门 |
 
@@ -556,7 +556,7 @@ curl -s http://127.0.0.1:4411/v1/audio/transcriptions -F file=@会议.wav -F mod
 
 - 声音服务 `19B10000-E8F2-537E-4F6C-D104768A1214`，声音数据 `19B10001-…`（通知）。每条通知前 3 个字节是包序号，后面是 Opus 数据（16 kHz 单声道，每帧 10 毫秒，约 32 kbps）。
 - 电量用标准的电池服务（`180F` / `2A19`），每 15 秒更新一次。
-- 余音固件要求加密配对，而且只认一个主人：要让电脑直接接，先在 App 里解除绑定（设备 → 解除绑定）。
+- 余音固件要求加密配对，而且同一时间只让一部手机连：要让电脑直接接，先在 App 里断开吊坠。
 
 可以直接参考 `tools/phone_sim.py --ble`：它用 [bleak](https://github.com/hbldh/bleak) 在电脑上接吊坠，再按手机的格式传给服务端，不到 60 行。
 

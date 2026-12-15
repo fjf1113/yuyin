@@ -14,5 +14,6 @@
 int yuyin_after_bt_enable(void);       /* load bonds, set name, register pairing policy */
 int yuyin_adv_start(void);             /* start advertising with name + owner flag */
 bool yuyin_link_secure(struct bt_conn *conn);
+void yuyin_boot_report(void);          /* yuyin_boot.c: one status line on the console */
 
 #endif

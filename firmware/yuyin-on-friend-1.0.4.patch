@@ -1,12 +1,13 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bc7767d..87057e5 100644
+index bc7767d..73960b5 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -13,6 +13,7 @@ target_sources(app PRIVATE
+@@ -13,6 +13,8 @@ target_sources(app PRIVATE
      src/audio.c
      src/codec.c
      src/lib/battery/battery.c
 +    src/yuyin.c
++    src/yuyin_boot.c
  )
  
  target_sources_ifdef(CONFIG_CODEC_OPUS app PRIVATE
@@ -24,10 +25,10 @@ index 0000000..5a0e81c
 +CONFIG_BT_HCI_CORE_LOG_LEVEL_DBG=n
 +CONFIG_BT_KEYS_LOG_LEVEL_DBG=y
 diff --git a/prj.conf b/prj.conf
-index 6ee4a23..6867c19 100644
+index 6ee4a23..c9988a3 100644
 --- a/prj.conf
 +++ b/prj.conf
-@@ -16,25 +16,27 @@ CONFIG_ADC=y
+@@ -16,25 +16,37 @@ CONFIG_ADC=y
  
  CONFIG_BT=y
  CONFIG_BT_PERIPHERAL=y
@@ -36,7 +37,18 @@ index 6ee4a23..6867c19 100644
 +CONFIG_BT_DEVICE_NAME_DYNAMIC=y
 +CONFIG_BT_DEVICE_NAME_MAX=16
  CONFIG_BT_MAX_CONN=1
- CONFIG_BT_MAX_PAIRED=1
+-CONFIG_BT_MAX_PAIRED=1
++CONFIG_BT_MAX_PAIRED=4
++CONFIG_BT_KEYS_OVERWRITE_OLDEST=y
++# A phone that lost its half of the bond ("Forget This Device", restore, new phone with the same
++# iCloud identity) must be able to pair again. Without this Zephyr refuses to replace a Just Works
++# bond with another Just Works pairing, and the pendant is locked out of its own phone.
++CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE=y
++# Never send a Security Request ourselves. Zephyr does it by default when a phone it remembers
++# reconnects; an iPhone that no longer has the key answers "Pairing Failed" and then never
++# starts a fresh pairing, so the pendant and its own phone loop connect/drop forever.
++# Without it the phone gets "Insufficient Encryption", and encrypts or pairs on its own.
++CONFIG_BT_GATT_AUTO_SEC_REQ=n
  CONFIG_BT_DEVICE_APPEARANCE=22
  CONFIG_BT_GATT_DYNAMIC_DB=y
  
@@ -56,11 +68,11 @@ index 6ee4a23..6867c19 100644
  CONFIG_BT_DIS_FW_REV=y
  CONFIG_BT_DIS_HW_REV=y
 -CONFIG_BT_DIS_FW_REV_STR="1.0.4"
-+CONFIG_BT_DIS_FW_REV_STR="1.0.4-yy3"
++CONFIG_BT_DIS_FW_REV_STR="1.0.4-yy5"
  CONFIG_BT_DIS_HW_REV_STR="Seeed Xiao BLE Sense"
  
  # Large packets
-@@ -83,4 +85,26 @@ CONFIG_BT_AUTO_PHY_UPDATE=y
+@@ -83,4 +95,26 @@ CONFIG_BT_AUTO_PHY_UPDATE=y
  # CONFIG_SEGGER_RTT_BUFFER_SIZE_UP=2048
  # CONFIG_RTT_CONSOLE=y
  # CONFIG_LOG_BACKEND_RTT=y
@@ -165,23 +177,27 @@ index 2d9f16d..a913b20 100644
          printk("Advertising failed to start (err %d)\n", err);
 diff --git a/src/yuyin.c b/src/yuyin.c
 new file mode 100644
-index 0000000..8babf42
+index 0000000..7c443bd
 --- /dev/null
 +++ b/src/yuyin.c
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,345 @@
 +/*
 + * Yuyin (余音) additions to the Omi DevKit 1 firmware:
 + *
-+ *  1. Encryption + owner binding
++ *  1. Encryption, one phone at a time (yy5; before that: one owner, forever)
 + *     - LE Secure Connections only, bonding on. All Omi GATT characteristics
 + *       require an encrypted link (see *_ENCRYPT perms in transport.c etc.).
-+ *     - A pendant that has no bond accepts the first phone that pairs ("owner").
-+ *       Once it has an owner, every other pairing request is rejected, so nobody
-+ *       else can subscribe to the microphone.
++ *     - Only one connection at a time (CONFIG_BT_MAX_CONN=1). While a phone is
++ *       connected the pendant does not advertise; when nothing is connected, any
++ *       phone may connect and pair. Up to CONFIG_BT_MAX_PAIRED phones are
++ *       remembered; a new one replaces the least recently used.
++ *       The old rule (first phone is the owner, everyone else rejected) locked
++ *       people out of their own pendant whenever the phone lost its half of
++ *       the bond.
 + *     - Connections that are not encrypted within a few seconds are dropped, so a
-+ *       stranger cannot just sit on the only connection slot.
-+ *     - Unbind only from software: the owner's app writes 0x01 to the control
-+ *       characteristic (no hardware reset procedure, by design).
++ *       device that never pairs cannot sit on the only connection slot.
++ *     - The app can still write 0x01 to the control characteristic to make the
++ *       pendant forget every phone.
 + *     - Pairing is LE Secure Connections "Just Works" (the pendant has no display
 + *       or keys): the link is encrypted, but there is no passkey step, so
 + *       CONFIG_BT_SMP_ENFORCE_MITM must be off or every pairing is rejected.
@@ -189,9 +205,8 @@ index 0000000..8babf42
 + *  2. Telling pendants apart
 + *     - Name "Yuyin-XXXX": XXXX = last 2 bytes of the chip's fixed BLE address.
 + *     - Manufacturer data (company 0xFFFF = test id):
-+ *         [0] 0x59 'Y'  [1] proto<<4 | flags (bit0 owned)  [2..4] last 3 address bytes
-+ *       so the app can list nearby pendants and see which are already owned
-+ *       without connecting.
++ *         [0] 0x59 'Y'  [1] proto<<4 | flags (bit0: was "owned", always 0 since yy5)  [2..4] last 3 address bytes
++ *       so the app can list nearby pendants without connecting.
 + */
 +#include "yuyin.h"
 +
@@ -212,15 +227,19 @@ index 0000000..8babf42
 +
 +#define YY_PROTO 1
 +#define YY_FLAG_OWNED 0x01
-+#define YY_SECURE_TIMEOUT_OWNED_MS 5000   /* owner's phone encrypts right away */
++#define YY_SECURE_TIMEOUT_OWNED_MS 5000   /* a phone we know encrypts right away */
 +#define YY_SECURE_TIMEOUT_NEW_MS 60000    /* first pairing waits for the iOS "Pair" tap */
 +
-+/* ---------- USB "1200 baud touch" -> serial DFU bootloader ----------
++/* ---------- USB serial: status line + "baud touch" into the bootloader ----------
 + * Same convention as the Adafruit/Seeed Arduino core: opening the USB serial port
 + * at 1200 baud reboots into the bootloader's serial DFU mode, so
 + * `adafruit-nrfutil dfu serial ... --touch 1200` can update a pendant without
-+ * anyone pressing the reset button (useful for batch flashing). */
++ * anyone pressing the reset button (useful for batch flashing).
++ * 2400 baud reboots into the bootloader's Bluetooth DFU mode instead: lets a
++ * developer test an over-the-air update from a computer that is not the owner.
++ * Opening the port at any other speed prints one status line. */
 +#define DFU_MAGIC_SERIAL_ONLY_RESET 0x4e
++#define DFU_MAGIC_OTA_RESET 0xa8
 +
 +static void baud_check(struct k_work *w);
 +static K_WORK_DELAYABLE_DEFINE(baud_work, baud_check);
@@ -228,12 +247,20 @@ index 0000000..8babf42
 +static void baud_check(struct k_work *w)
 +{
 +    const struct device *dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
-+    uint32_t baud = 0;
-+    if (device_is_ready(dev) && uart_line_ctrl_get(dev, UART_LINE_CTRL_BAUD_RATE, &baud) == 0 && baud == 1200) {
-+        YLOG("1200 baud touch: rebooting to serial DFU");
-+        k_busy_wait(50000);
-+        NRF_POWER->GPREGRET = DFU_MAGIC_SERIAL_ONLY_RESET;
-+        NVIC_SystemReset();
++    static bool was_open;
++    uint32_t baud = 0, dtr = 0;
++    if (device_is_ready(dev)) {
++        if (uart_line_ctrl_get(dev, UART_LINE_CTRL_BAUD_RATE, &baud) == 0 && (baud == 1200 || baud == 2400)) {
++            YLOG("%u baud touch: rebooting to %s DFU", (unsigned) baud, baud == 1200 ? "serial" : "Bluetooth");
++            k_busy_wait(50000);
++            NRF_POWER->GPREGRET = baud == 1200 ? DFU_MAGIC_SERIAL_ONLY_RESET : DFU_MAGIC_OTA_RESET;
++            NVIC_SystemReset();
++        }
++        uart_line_ctrl_get(dev, UART_LINE_CTRL_DTR, &dtr);
++        if (dtr && !was_open) {
++            yuyin_boot_report();
++        }
++        was_open = dtr;
 +    }
 +    k_work_reschedule(&baud_work, K_MSEC(300));
 +}
@@ -283,7 +310,7 @@ index 0000000..8babf42
 +    mfg[0] = 0xFF; /* company id 0xFFFF (little endian): reserved for testing */
 +    mfg[1] = 0xFF;
 +    mfg[2] = 0x59; /* 'Y' */
-+    mfg[3] = (YY_PROTO << 4) | (has_owner() ? YY_FLAG_OWNED : 0);
++    mfg[3] = (YY_PROTO << 4); /* never "owned": any phone may pair while nothing is connected */
 +    memcpy(&mfg[4], addr_tail, 3);
 +    sd[0].data_len = strlen(dev_name);
 +}
@@ -317,12 +344,13 @@ index 0000000..8babf42
 +
 +/* ---------- pairing policy ---------- */
 +
++static struct k_work_delayable secure_work;
++
 +static enum bt_security_err pairing_accept(struct bt_conn *conn, const struct bt_conn_pairing_feat *const feat)
 +{
-+    if (has_owner()) {
-+        YLOG("pairing rejected: pendant already has an owner");
-+        return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
-+    }
++    YLOG("pairing request accepted");
++    /* A phone we remember that lost its key pairs again: give its user time for the "Pair" tap too. */
++    k_work_reschedule(&secure_work, K_MSEC(YY_SECURE_TIMEOUT_NEW_MS));
 +    return BT_SECURITY_ERR_SUCCESS;
 +}
 +
@@ -338,7 +366,7 @@ index 0000000..8babf42
 +
 +static void pairing_complete(struct bt_conn *conn, bool bonded)
 +{
-+    YLOG("paired, bonded=%d -> owner set", bonded);
++    YLOG("paired, bonded=%d", bonded);
 +    k_work_reschedule(&adv_refresh_work, K_MSEC(100));
 +}
 +
@@ -363,7 +391,7 @@ index 0000000..8babf42
 +        bt_conn_disconnect(pending_conn, BT_HCI_ERR_AUTH_FAIL);
 +    }
 +}
-+static K_WORK_DELAYABLE_DEFINE(secure_work, secure_timeout);
++static struct k_work_delayable secure_work = Z_WORK_DELAYABLE_INITIALIZER(secure_timeout);
 +
 +static void on_connected(struct bt_conn *conn, uint8_t err)
 +{
@@ -374,7 +402,7 @@ index 0000000..8babf42
 +        bt_conn_unref(pending_conn);
 +    }
 +    pending_conn = bt_conn_ref(conn);
-+    bool owned = has_owner();
++    bool owned = bt_addr_le_is_bonded(BT_ID_DEFAULT, bt_conn_get_dst(conn)); /* resolved to the identity address if we know this phone */
 +    /* Don't send a Security Request on a fresh connection: iOS/macOS answer it with
 +     * "Pairing Failed (unspecified)". Instead the phone gets "Insufficient
 +     * Encryption" when it subscribes to the mic and starts pairing itself (that
@@ -423,7 +451,7 @@ index 0000000..8babf42
 +
 +static ssize_t ctrl_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf, uint16_t len, uint16_t offset)
 +{
-+    uint8_t v[2] = {YY_PROTO, has_owner() ? YY_FLAG_OWNED : 0};
++    uint8_t v[2] = {YY_PROTO, 0};
 +    return bt_gatt_attr_read(conn, attr, buf, len, offset, v, sizeof(v));
 +}
 +
@@ -439,7 +467,7 @@ index 0000000..8babf42
 +    }
 +    switch (((const uint8_t *) buf)[0]) {
 +    case YY_CMD_UNBIND:
-+        YLOG("owner asked to unbind");
++        YLOG("app asked to forget all phones");
 +        k_work_reschedule(&unbind_work, K_MSEC(300)); /* let the write response go out first */
 +        return len;
 +    default:
@@ -490,7 +518,7 @@ index 0000000..8babf42
 +        bt_set_name(dev_name);
 +    }
 +
-+    YLOG("%s, owner: %s", dev_name, has_owner() ? "yes" : "no (open for pairing)");
++    YLOG("%s, remembers a phone: %s", dev_name, has_owner() ? "yes" : "no");
 +    return 0;
 +}
 +
@@ -500,10 +528,10 @@ index 0000000..8babf42
 +}
 diff --git a/src/yuyin.h b/src/yuyin.h
 new file mode 100644
-index 0000000..76197e6
+index 0000000..06f004a
 --- /dev/null
 +++ b/src/yuyin.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,19 @@
 +#ifndef YUYIN_H
 +#define YUYIN_H
 +
@@ -520,5 +548,203 @@ index 0000000..76197e6
 +int yuyin_after_bt_enable(void);       /* load bonds, set name, register pairing policy */
 +int yuyin_adv_start(void);             /* start advertising with name + owner flag */
 +bool yuyin_link_secure(struct bt_conn *conn);
++void yuyin_boot_report(void);          /* yuyin_boot.c: one status line on the console */
 +
++#endif
+diff --git a/src/yuyin_boot.c b/src/yuyin_boot.c
+new file mode 100644
+index 0000000..65f07ab
+--- /dev/null
++++ b/src/yuyin_boot.c
+@@ -0,0 +1,191 @@
++/*
++ * Yuyin boot guard: the very first code the firmware runs.
++ *
++ * 1. Clean start. After a Bluetooth (OTA) update the bootloader (Seeed's build of
++ *    the Adafruit nRF52 bootloader 0.6.1) does not reset the chip: it shuts its
++ *    Bluetooth stack down and jumps straight into the new firmware. What we
++ *    measured at that moment: the USB controller still enabled with its interrupt
++ *    unmasked, the crystal oscillator and the RC low-frequency clock still
++ *    running. Zephyr assumes a freshly reset chip, so the old firmware hung there
++ *    (no USB, no Bluetooth, no crash to recover from) until someone power-cycled
++ *    the pendant. So every boot is done twice: the first entry only records what
++ *    it found and asks for a real reset; the second entry (marked in GPREGRET2,
++ *    which survives a soft reset) is known to come from a freshly reset chip and
++ *    continues. Cost: ~0.1 s per boot.
++ *
++ * 2. Rescue. An update replaces the only copy of the firmware. If a new build
++ *    keeps crashing, CONFIG_RESET_ON_FATAL_ERROR would reboot it forever. After
++ *    YB_MAX_QUICK_BOOTS boots that never stayed up for YB_HEALTHY_AFTER_S the
++ *    guard hands the pendant to the bootloader's Bluetooth update mode, where
++ *    the phone can flash a good build again.
++ *
++ * This runs before .data/.bss exist: only registers and the .noinit struct.
++ */
++#include <string.h>
++#include <zephyr/kernel.h>
++#include <zephyr/linker/section_tags.h>
++#include <nrf.h>
++#include "yuyin.h"
++
++void SystemInit(void);
++
++#define YB_MAGIC 0x59423031u /* "YB01" */
++#define YB_CLEAN_MARK 0xC1
++#define YB_DFU_MAGIC_OTA_RESET 0xA8 /* Adafruit/Seeed bootloader: start in Bluetooth DFU mode */
++#define YB_MAX_QUICK_BOOTS 6
++#define YB_HEALTHY_AFTER_S 60
++
++enum {
++    S_RESETREAS,
++    S_GPREGRET,
++    S_LFCLKSTAT,
++    S_LFCLKSRCCOPY,
++    S_HFCLKSTAT,
++    S_CLOCK_INTEN,
++    S_CLOCK_EVENTS,
++    S_POWER_INTEN,
++    S_NVIC_ISER0,
++    S_NVIC_ISER1,
++    S_NVIC_ISPR0,
++    S_NVIC_ISPR1,
++    S_SCB_ICSR,
++    S_SCB_VTOR,
++    S_CPU,
++    S_RTC0_INTEN,
++    S_RTC0_EVTEN,
++    S_RTC1_INTEN,
++    S_RTC1_EVTEN,
++    S_PPI_CHEN,
++    S_RADIO_INTEN,
++    S_RADIO_STATE,
++    S_TIMER0_INTEN,
++    S_WDT_RUN,
++    S_MWU_REGIONEN,
++    S_MWU_INTEN,
++    S_TEMP_INTEN,
++    S_RNG_INTEN,
++    S_ECB_CCM_AAR,
++    S_EGU_INTEN,
++    S_USB,
++    S_SYSTICK,
++    S_COUNT
++};
++
++struct yy_boot_state {
++    uint32_t magic;
++    uint32_t quick_boots; /* boots since the firmware last stayed up long enough */
++    uint32_t rescues;     /* times the guard gave up and entered update mode */
++    uint32_t passes;      /* first entries (each boot = one) since power-on */
++    uint32_t snap[S_COUNT];
++};
++
++static __noinit struct yy_boot_state yb;
++
++static void snapshot(uint32_t *s)
++{
++    s[S_RESETREAS] = NRF_POWER->RESETREAS;
++    s[S_GPREGRET] = NRF_POWER->GPREGRET;
++    s[S_LFCLKSTAT] = NRF_CLOCK->LFCLKSTAT;
++    s[S_LFCLKSRCCOPY] = NRF_CLOCK->LFCLKSRCCOPY;
++    s[S_HFCLKSTAT] = NRF_CLOCK->HFCLKSTAT;
++    s[S_CLOCK_INTEN] = NRF_CLOCK->INTENSET;
++    s[S_CLOCK_EVENTS] = (NRF_CLOCK->EVENTS_HFCLKSTARTED ? 1 : 0) | (NRF_CLOCK->EVENTS_LFCLKSTARTED ? 2 : 0) |
++                        (NRF_CLOCK->EVENTS_DONE ? 8 : 0) | (NRF_CLOCK->EVENTS_CTTO ? 16 : 0);
++    s[S_POWER_INTEN] = NRF_POWER->INTENSET;
++    s[S_NVIC_ISER0] = NVIC->ISER[0];
++    s[S_NVIC_ISER1] = NVIC->ISER[1];
++    s[S_NVIC_ISPR0] = NVIC->ISPR[0];
++    s[S_NVIC_ISPR1] = NVIC->ISPR[1];
++    s[S_SCB_ICSR] = SCB->ICSR;
++    s[S_SCB_VTOR] = SCB->VTOR;
++    s[S_CPU] = (__get_CONTROL() & 0xFF) | ((__get_PRIMASK() & 0xFF) << 8) | ((__get_BASEPRI() & 0xFF) << 16) |
++               ((__get_FAULTMASK() & 0xFF) << 24);
++    s[S_RTC0_INTEN] = NRF_RTC0->INTENSET;
++    s[S_RTC0_EVTEN] = NRF_RTC0->EVTEN;
++    s[S_RTC1_INTEN] = NRF_RTC1->INTENSET;
++    s[S_RTC1_EVTEN] = NRF_RTC1->EVTEN;
++    s[S_PPI_CHEN] = NRF_PPI->CHEN;
++    s[S_RADIO_INTEN] = NRF_RADIO->INTENSET;
++    s[S_RADIO_STATE] = NRF_RADIO->STATE | (NRF_RADIO->POWER << 8);
++    s[S_TIMER0_INTEN] = NRF_TIMER0->INTENSET;
++    s[S_WDT_RUN] = NRF_WDT->RUNSTATUS;
++    s[S_MWU_REGIONEN] = NRF_MWU->REGIONEN;
++    s[S_MWU_INTEN] = NRF_MWU->INTEN | NRF_MWU->NMIEN;
++    s[S_TEMP_INTEN] = NRF_TEMP->INTENSET;
++    s[S_RNG_INTEN] = NRF_RNG->INTENSET;
++    s[S_ECB_CCM_AAR] = (NRF_ECB->INTENSET & 0xFF) | ((NRF_CCM->INTENSET & 0xFF) << 8) | ((NRF_AAR->INTENSET & 0xFF) << 16);
++    s[S_EGU_INTEN] = NRF_EGU0->INTENSET | NRF_EGU1->INTENSET | NRF_EGU2->INTENSET | NRF_EGU3->INTENSET |
++                     NRF_EGU4->INTENSET | NRF_EGU5->INTENSET;
++    s[S_USB] = (NRF_USBD->ENABLE & 0xFF) | ((NRF_POWER->USBREGSTATUS & 0xFF) << 8);
++    s[S_SYSTICK] = SysTick->CTRL;
++}
++
++/* Replaces the SoC default (the linker script only PROVIDEs z_arm_platform_init = SystemInit). */
++void z_arm_platform_init(void)
++{
++    if (yb.magic != YB_MAGIC) { /* power-on: RAM is random */
++        memset(&yb, 0, sizeof(yb));
++        yb.magic = YB_MAGIC;
++    }
++
++    if ((NRF_POWER->GPREGRET2 & 0xFF) != YB_CLEAN_MARK) {
++        /* First entry: we do not know what ran before us. Note it, then really reset. */
++        snapshot(yb.snap);
++        yb.passes++;
++        NRF_POWER->RESETREAS = yb.snap[S_RESETREAS]; /* write-1-to-clear; the bootloader leaves this to us */
++        NRF_POWER->GPREGRET = 0; /* a request the bootloader has already served must not be served again */
++        NRF_POWER->GPREGRET2 = YB_CLEAN_MARK;
++        NVIC_SystemReset();
++    }
++    NRF_POWER->GPREGRET2 = 0;
++
++    if (++yb.quick_boots > YB_MAX_QUICK_BOOTS) {
++        yb.quick_boots = 0;
++        yb.rescues++;
++        NRF_POWER->GPREGRET = YB_DFU_MAGIC_OTA_RESET;
++        NVIC_SystemReset();
++    }
++
++    SystemInit();
++}
++
++/* ---------- after the kernel is up ---------- */
++
++static void healthy(struct k_work *w)
++{
++    yb.quick_boots = 0;
++}
++static K_WORK_DELAYABLE_DEFINE(healthy_work, healthy);
++
++static int boot_guard_init(void)
++{
++    k_work_schedule(&healthy_work, K_SECONDS(YB_HEALTHY_AFTER_S));
++    return 0;
++}
++SYS_INIT(boot_guard_init, APPLICATION, 98);
++
++/* One line of facts for whoever opens the USB serial port. */
++void yuyin_boot_report(void)
++{
++    printk("[yuyin] fw %s, boot: passes=%u quick=%u rescues=%u, found at first entry:", CONFIG_BT_DIS_FW_REV_STR,
++           (unsigned) yb.passes, (unsigned) yb.quick_boots, (unsigned) yb.rescues);
++    for (int i = 0; i < S_COUNT; i++) {
++        printk(" %x", (unsigned) yb.snap[i]);
++    }
++    printk("\n");
++}
++
++#ifdef YY_TEST_CRASH_LOOP
++/* Test build only: a firmware that dies 5 s after every boot, to prove the rescue path. */
++static void crash(struct k_work *w)
++{
++    k_panic();
++}
++static K_WORK_DELAYABLE_DEFINE(crash_work, crash);
++static int crash_init(void)
++{
++    k_work_schedule(&crash_work, K_SECONDS(5));
++    return 0;
++}
++SYS_INIT(crash_init, APPLICATION, 99);
 +#endif

@@ -160,7 +160,8 @@ struct DeviceCenterView: View {
             Tile(id: "home", icon: "house", name: String(localized: "家里的电脑"), value: link.summary.0, problem: p["upload"] != nil && link.active == nil ? String(localized: "连不上") : nil, open: "transfer"),
             Tile(id: "sound", icon: "waveform", name: String(localized: "声音"), value: pendant.link == .connected ? (pendant.paused ? String(localized: "已暂停") : String(localized: "每秒 \(store.packetsPerSec) 包")) : "—", problem: nil, open: "link"),
             Tile(id: "perm", icon: "figure.walk", name: String(localized: "位置与移动"), value: (context.locationOn ? String(localized: "位置在记") : String(localized: "位置没开")) + " · " + (context.motionNow.map { displayName(moveName($0) ?? "静止") } ?? String(localized: "移动在记")), problem: p["perm"]?.tile),
-            Tile(id: "fw", icon: "lock.shield", name: String(localized: "固件与加密"), value: pendant.fw.map { $0.contains("yy") ? String(localized: "\($0) · 已加密") : String(localized: "\($0) · 没加密") } ?? pendant.name, problem: nil, open: "link"),
+            Tile(id: "fw", icon: FirmwareUpdater.newer(than: pendant.fw) == nil ? "lock.shield" : "arrow.down.circle", name: String(localized: "固件与加密"),
+                 value: FirmwareUpdater.newer(than: pendant.fw).map { String(localized: "可以升级到 \($0)") } ?? pendant.fw.map { $0.contains("yy") ? String(localized: "\($0) · 已加密") : String(localized: "\($0) · 没加密") } ?? pendant.name, problem: nil, open: "firmware"),
         ]
     }
 
@@ -184,6 +185,7 @@ struct DeviceCenterView: View {
             .sheet(item: Binding(get: { sheet.map { IDS(id: $0) } }, set: { sheet = $0?.id })) { s in
                 switch s.id {
                 case "link": LinkSheet().presentationDetents([.medium, .large])
+                case "firmware": FirmwareSheet().presentationDetents([.medium, .large])
                 case "watch":
                     NavigationStack {
                         ScrollView { WatchPanel(day: day).padding(16) }.background(V5Background())

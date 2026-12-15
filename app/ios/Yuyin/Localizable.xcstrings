@@ -265,6 +265,36 @@
         }
       }
     },
+    "%@ 不认这台手机，不再连它": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ won’t accept this iPhone, giving up on it"
+          }
+        }
+      }
+    },
+    "%@ 不认这台手机：它绑定的是别的手机（要先在那台手机的余音里解除绑定）。已换回你原来的吊坠。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ won’t accept this iPhone: it is paired with another phone (unpair it in Yuyin on that phone first). Switched back to your own pendant."
+          }
+        }
+      }
+    },
+    "%@ 不认这台手机：它绑定的是别的手机（要先在那台手机的余音里解除绑定），或者你没点「配对」。已停止连它。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ won’t accept this iPhone: it is paired with another phone (unpair it in Yuyin on that phone first), or you didn’t tap Pair. Stopped connecting to it."
+          }
+        }
+      }
+    },
     "%@ 公里": {
       "localizations": {
         "en": {
@@ -1297,6 +1327,26 @@
         }
       }
     },
+    "App 里带的": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In this app"
+          }
+        }
+      }
+    },
+    "App 里的固件安装包打不开": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The firmware package inside the app can't be opened"
+          }
+        }
+      }
+    },
     "Apple Watch": {
       "localizations": {
         "en": {
@@ -2021,6 +2071,16 @@
         }
       }
     },
+    "上次升级传到一半断了的话，吊坠会一直等在升级模式里（连不上、不录音）。把它放到手机旁边点这里，接着传完。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If the last update was cut off midway, the pendant waits in update mode (it won't connect or record). Put it next to the iPhone and tap here to finish."
+          }
+        }
+      }
+    },
     "上次连着是%@。": {
       "localizations": {
         "en": {
@@ -2483,6 +2543,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Earlier recordings"
+          }
+        }
+      }
+    },
+    "传输中数据对不上，再试一次。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data got corrupted on the way. Try again."
           }
         }
       }
@@ -3019,6 +3089,26 @@
         }
       }
     },
+    "再试一次": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
+          }
+        }
+      }
+    },
+    "准备中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing…"
+          }
+        }
+      }
+    },
     "出错了（%lld）": {
       "localizations": {
         "en": {
@@ -3215,6 +3305,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "kcal"
+          }
+        }
+      }
+    },
+    "升级到 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update to %@"
+          }
+        }
+      }
+    },
+    "升级好了": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated"
+          }
+        }
+      }
+    },
+    "升级被中断了": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The update was interrupted"
           }
         }
       }
@@ -3677,6 +3797,16 @@
         }
       }
     },
+    "可以升级到 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update to %@ available"
+          }
+        }
+      }
+    },
     "可以添加 · 加密": {
       "localizations": {
         "en": {
@@ -3813,6 +3943,16 @@
         }
       }
     },
+    "吊坠不让这台手机升级：要用绑定它的那台手机。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pendant refused: only the iPhone it is paired with can update it."
+          }
+        }
+      }
+    },
     "吊坠只剩 %lld%%": {
       "localizations": {
         "en": {
@@ -3823,12 +3963,32 @@
         }
       }
     },
+    "吊坠已经重新连上，接着录。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pendant is back and recording."
+          }
+        }
+      }
+    },
     "吊坠录的声音先存在手机里，连上后自动补上。": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
             "value": "Pendant audio is kept on your phone and syncs automatically once connected."
+          }
+        }
+      }
+    },
+    "吊坠放在手机旁边，别关掉余音。中途断了也不会坏，再点一次就接着传。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep the pendant next to the iPhone and keep Yuyin open. An interrupted update does no harm: tap again to continue."
           }
         }
       }
@@ -3869,6 +4029,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Pendant not connected · nothing recorded today"
+          }
+        }
+      }
+    },
+    "吊坠现在": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On the pendant"
           }
         }
       }
@@ -3999,6 +4169,16 @@
         }
       }
     },
+    "和吊坠的连接断了。离近一点，再点一次。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lost the connection to the pendant. Move closer and tap again."
+          }
+        }
+      }
+    },
     "和平时差不多。": {
       "localizations": {
         "en": {
@@ -4085,6 +4265,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Firmware"
+          }
+        }
+      }
+    },
+    "固件传完了，但吊坠没有重新连上。把吊坠的开关关一下再打开；还不行就再升级一次。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The firmware was sent, but the pendant hasn't reconnected. Switch the pendant off and on; if that doesn't help, update again."
+          }
+        }
+      }
+    },
+    "固件升级": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Firmware update"
           }
         }
       }
@@ -4547,6 +4747,16 @@
         }
       }
     },
+    "大约 3 分钟。吊坠放在手机旁边，别切到别的 App。升级时不录音，配对不用重做。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Takes about 3 minutes. Keep the pendant next to the iPhone and stay in this app. Recording pauses during the update; pairing is kept."
+          }
+        }
+      }
+    },
     "好": {
       "localizations": {
         "en": {
@@ -4915,6 +5125,16 @@
         }
       }
     },
+    "已经是最新的": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up to date"
+          }
+        }
+      }
+    },
     "已经绑定了别的手机": {
       "localizations": {
         "en": {
@@ -5083,6 +5303,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Start"
+          }
+        }
+      }
+    },
+    "开始升级固件，先放下连接": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting firmware update, releasing the connection"
           }
         }
       }
@@ -5553,6 +5783,16 @@
         }
       }
     },
+    "手机蓝牙关着": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth is off on this iPhone"
+          }
+        }
+      }
+    },
     "手机蓝牙关着。": {
       "localizations": {
         "en": {
@@ -5689,6 +5929,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "The rescue pool is empty"
+          }
+        }
+      }
+    },
+    "找一找停在升级模式的吊坠": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Look for a pendant stuck in update mode"
+          }
+        }
+      }
+    },
+    "找不到这个吊坠，离近一点再试": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can't find this pendant. Move closer and try again"
+          }
+        }
+      }
+    },
+    "找到吊坠，接着升级": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Find the pendant and continue"
           }
         }
       }
@@ -6327,12 +6597,32 @@
         }
       }
     },
+    "校验，启动新固件…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying and starting the new firmware…"
+          }
+        }
+      }
+    },
     "次/分": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
             "value": "bpm"
+          }
+        }
+      }
+    },
+    "正在传新固件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending the new firmware"
           }
         }
       }
@@ -6503,6 +6793,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Not encrypted (old firmware)"
+          }
+        }
+      }
+    },
+    "没升级成（%lld）：%@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update failed (%lld): %@"
           }
         }
       }
@@ -7329,6 +7629,16 @@
         }
       }
     },
+    "电量太低，先充一会儿电再升级。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Battery is too low. Charge it for a while first."
+          }
+        }
+      }
+    },
     "电量连上后显示": {
       "localizations": {
         "en": {
@@ -7575,6 +7885,16 @@
         }
       }
     },
+    "等吊坠重新连上…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for the pendant to reconnect…"
+          }
+        }
+      }
+    },
     "粘贴配对链接": {
       "localizations": {
         "en": {
@@ -7631,6 +7951,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "About %lld h of recording left. Charge it when you can."
+          }
+        }
+      }
+    },
+    "绑定过手机 · 是这台就能连上": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Already paired · connects if it was this iPhone"
           }
         }
       }
@@ -7987,6 +8317,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Knows your voice"
+          }
+        }
+      }
+    },
+    "让吊坠进入升级模式…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Putting the pendant into update mode…"
           }
         }
       }
@@ -8675,6 +9015,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "This pendant"
+          }
+        }
+      }
+    },
+    "这个吊坠是原版固件，不在这里升级": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This pendant runs stock firmware, which can't be updated here"
           }
         }
       }
@@ -9473,6 +9823,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Nearby"
+          }
+        }
+      }
+    },
+    "附近没有停在升级模式的吊坠。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No pendant in update mode nearby."
+          }
+        }
+      }
+    },
+    "附近没有停在升级模式的吊坠。等它自己连回来再试，或把开关关一下再打开。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No pendant in update mode nearby. Wait for it to reconnect and try again, or switch it off and on."
           }
         }
       }

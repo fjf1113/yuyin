@@ -1,16 +1,20 @@
 /*
  * Yuyin (余音) additions to the Omi DevKit 1 firmware:
  *
- *  1. Encryption + owner binding
+ *  1. Encryption, one phone at a time (yy5; before that: one owner, forever)
  *     - LE Secure Connections only, bonding on. All Omi GATT characteristics
  *       require an encrypted link (see *_ENCRYPT perms in transport.c etc.).
- *     - A pendant that has no bond accepts the first phone that pairs ("owner").
- *       Once it has an owner, every other pairing request is rejected, so nobody
- *       else can subscribe to the microphone.
+ *     - Only one connection at a time (CONFIG_BT_MAX_CONN=1). While a phone is
+ *       connected the pendant does not advertise; when nothing is connected, any
+ *       phone may connect and pair. Up to CONFIG_BT_MAX_PAIRED phones are
+ *       remembered; a new one replaces the least recently used.
+ *       The old rule (first phone is the owner, everyone else rejected) locked
+ *       people out of their own pendant whenever the phone lost its half of
+ *       the bond.
  *     - Connections that are not encrypted within a few seconds are dropped, so a
- *       stranger cannot just sit on the only connection slot.
- *     - Unbind only from software: the owner's app writes 0x01 to the control
- *       characteristic (no hardware reset procedure, by design).
+ *       device that never pairs cannot sit on the only connection slot.
+ *     - The app can still write 0x01 to the control characteristic to make the
+ *       pendant forget every phone.
  *     - Pairing is LE Secure Connections "Just Works" (the pendant has no display
  *       or keys): the link is encrypted, but there is no passkey step, so
  *       CONFIG_BT_SMP_ENFORCE_MITM must be off or every pairing is rejected.
@@ -18,9 +22,8 @@
  *  2. Telling pendants apart
  *     - Name "Yuyin-XXXX": XXXX = last 2 bytes of the chip's fixed BLE address.
  *     - Manufacturer data (company 0xFFFF = test id):
- *         [0] 0x59 'Y'  [1] proto<<4 | flags (bit0 owned)  [2..4] last 3 address bytes
- *       so the app can list nearby pendants and see which are already owned
- *       without connecting.
+ *         [0] 0x59 'Y'  [1] proto<<4 | flags (bit0: was "owned", always 0 since yy5)  [2..4] last 3 address bytes
+ *       so the app can list nearby pendants without connecting.
  */
 #include "yuyin.h"
 
@@ -41,15 +44,19 @@
 
 #define YY_PROTO 1
 #define YY_FLAG_OWNED 0x01
-#define YY_SECURE_TIMEOUT_OWNED_MS 5000   /* owner's phone encrypts right away */
+#define YY_SECURE_TIMEOUT_OWNED_MS 5000   /* a phone we know encrypts right away */
 #define YY_SECURE_TIMEOUT_NEW_MS 60000    /* first pairing waits for the iOS "Pair" tap */
 
-/* ---------- USB "1200 baud touch" -> serial DFU bootloader ----------
+/* ---------- USB serial: status line + "baud touch" into the bootloader ----------
  * Same convention as the Adafruit/Seeed Arduino core: opening the USB serial port
  * at 1200 baud reboots into the bootloader's serial DFU mode, so
  * `adafruit-nrfutil dfu serial ... --touch 1200` can update a pendant without
- * anyone pressing the reset button (useful for batch flashing). */
+ * anyone pressing the reset button (useful for batch flashing).
+ * 2400 baud reboots into the bootloader's Bluetooth DFU mode instead: lets a
+ * developer test an over-the-air update from a computer that is not the owner.
+ * Opening the port at any other speed prints one status line. */
 #define DFU_MAGIC_SERIAL_ONLY_RESET 0x4e
+#define DFU_MAGIC_OTA_RESET 0xa8
 
 static void baud_check(struct k_work *w);
 static K_WORK_DELAYABLE_DEFINE(baud_work, baud_check);
@@ -57,12 +64,20 @@ static K_WORK_DELAYABLE_DEFINE(baud_work, baud_check);
 static void baud_check(struct k_work *w)
 {
     const struct device *dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
-    uint32_t baud = 0;
-    if (device_is_ready(dev) && uart_line_ctrl_get(dev, UART_LINE_CTRL_BAUD_RATE, &baud) == 0 && baud == 1200) {
-        YLOG("1200 baud touch: rebooting to serial DFU");
-        k_busy_wait(50000);
-        NRF_POWER->GPREGRET = DFU_MAGIC_SERIAL_ONLY_RESET;
-        NVIC_SystemReset();
+    static bool was_open;
+    uint32_t baud = 0, dtr = 0;
+    if (device_is_ready(dev)) {
+        if (uart_line_ctrl_get(dev, UART_LINE_CTRL_BAUD_RATE, &baud) == 0 && (baud == 1200 || baud == 2400)) {
+            YLOG("%u baud touch: rebooting to %s DFU", (unsigned) baud, baud == 1200 ? "serial" : "Bluetooth");
+            k_busy_wait(50000);
+            NRF_POWER->GPREGRET = baud == 1200 ? DFU_MAGIC_SERIAL_ONLY_RESET : DFU_MAGIC_OTA_RESET;
+            NVIC_SystemReset();
+        }
+        uart_line_ctrl_get(dev, UART_LINE_CTRL_DTR, &dtr);
+        if (dtr && !was_open) {
+            yuyin_boot_report();
+        }
+        was_open = dtr;
     }
     k_work_reschedule(&baud_work, K_MSEC(300));
 }
@@ -112,7 +127,7 @@ static void fill_adv(void)
     mfg[0] = 0xFF; /* company id 0xFFFF (little endian): reserved for testing */
     mfg[1] = 0xFF;
     mfg[2] = 0x59; /* 'Y' */
-    mfg[3] = (YY_PROTO << 4) | (has_owner() ? YY_FLAG_OWNED : 0);
+    mfg[3] = (YY_PROTO << 4); /* never "owned": any phone may pair while nothing is connected */
     memcpy(&mfg[4], addr_tail, 3);
     sd[0].data_len = strlen(dev_name);
 }
@@ -146,12 +161,13 @@ static K_WORK_DELAYABLE_DEFINE(adv_refresh_work, adv_refresh);
 
 /* ---------- pairing policy ---------- */
 
+static struct k_work_delayable secure_work;
+
 static enum bt_security_err pairing_accept(struct bt_conn *conn, const struct bt_conn_pairing_feat *const feat)
 {
-    if (has_owner()) {
-        YLOG("pairing rejected: pendant already has an owner");
-        return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
-    }
+    YLOG("pairing request accepted");
+    /* A phone we remember that lost its key pairs again: give its user time for the "Pair" tap too. */
+    k_work_reschedule(&secure_work, K_MSEC(YY_SECURE_TIMEOUT_NEW_MS));
     return BT_SECURITY_ERR_SUCCESS;
 }
 
@@ -167,7 +183,7 @@ static struct bt_conn_auth_cb auth_cb = {
 
 static void pairing_complete(struct bt_conn *conn, bool bonded)
 {
-    YLOG("paired, bonded=%d -> owner set", bonded);
+    YLOG("paired, bonded=%d", bonded);
     k_work_reschedule(&adv_refresh_work, K_MSEC(100));
 }
 
@@ -192,7 +208,7 @@ static void secure_timeout(struct k_work *w)
         bt_conn_disconnect(pending_conn, BT_HCI_ERR_AUTH_FAIL);
     }
 }
-static K_WORK_DELAYABLE_DEFINE(secure_work, secure_timeout);
+static struct k_work_delayable secure_work = Z_WORK_DELAYABLE_INITIALIZER(secure_timeout);
 
 static void on_connected(struct bt_conn *conn, uint8_t err)
 {
@@ -203,7 +219,7 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
         bt_conn_unref(pending_conn);
     }
     pending_conn = bt_conn_ref(conn);
-    bool owned = has_owner();
+    bool owned = bt_addr_le_is_bonded(BT_ID_DEFAULT, bt_conn_get_dst(conn)); /* resolved to the identity address if we know this phone */
     /* Don't send a Security Request on a fresh connection: iOS/macOS answer it with
      * "Pairing Failed (unspecified)". Instead the phone gets "Insufficient
      * Encryption" when it subscribes to the mic and starts pairing itself (that
@@ -252,7 +268,7 @@ static K_WORK_DELAYABLE_DEFINE(unbind_work, unbind_deferred);
 
 static ssize_t ctrl_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf, uint16_t len, uint16_t offset)
 {
-    uint8_t v[2] = {YY_PROTO, has_owner() ? YY_FLAG_OWNED : 0};
+    uint8_t v[2] = {YY_PROTO, 0};
     return bt_gatt_attr_read(conn, attr, buf, len, offset, v, sizeof(v));
 }
 
@@ -268,7 +284,7 @@ static ssize_t ctrl_write(struct bt_conn *conn,
     }
     switch (((const uint8_t *) buf)[0]) {
     case YY_CMD_UNBIND:
-        YLOG("owner asked to unbind");
+        YLOG("app asked to forget all phones");
         k_work_reschedule(&unbind_work, K_MSEC(300)); /* let the write response go out first */
         return len;
     default:
@@ -319,7 +335,7 @@ int yuyin_after_bt_enable(void)
         bt_set_name(dev_name);
     }
 
-    YLOG("%s, owner: %s", dev_name, has_owner() ? "yes" : "no (open for pairing)");
+    YLOG("%s, remembers a phone: %s", dev_name, has_owner() ? "yes" : "no");
     return 0;
 }
 

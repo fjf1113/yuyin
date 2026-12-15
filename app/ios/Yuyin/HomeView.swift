@@ -508,6 +508,7 @@ struct PendantWeb: UIViewRepresentable {
 struct LinkSheet: View {
     @EnvironmentObject var pendant: Pendant
     @State private var confirmUnbind = false
+    @State private var firmware = false
     var body: some View {
         NavigationStack {
             List {
@@ -533,13 +534,13 @@ struct LinkSheet: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(n.name).font(.headline).foregroundStyle(.primary)
-                                        Text(!n.secure ? "旧固件 · 没加密" : n.owned ? "已经绑定了别的手机" : "可以添加 · 加密").font(.footnote)
+                                        Text(!n.secure ? "旧固件 · 没加密" : n.owned ? "绑定过手机 · 是这台就能连上" : "可以添加 · 加密").font(.footnote)
                                             .foregroundStyle(n.secure && !n.owned ? Color.green : .secondary)
                                     }
                                     Spacer()
                                     Text(n.rssi > -60 ? "就在旁边" : n.rssi > -75 ? "附近" : "较远").font(.footnote).foregroundStyle(.secondary)
                                 }
-                            }.disabled(n.secure && n.owned)
+                            }   // 0.18：绑定过的也能点。分不清它认的是别人的手机还是这台（有两个吊坠时换过去就换不回来）；不是这台的话吊坠会拒绝，上面那行提示会说明
                         }
                     } header: { Text(pendant.boundID == nil ? "添加吊坠" : "附近还有这些吊坠 · 点一下换成它") } footer: { Text("第一次连会弹出「蓝牙配对请求」，点「配对」；只要配一次，以后靠近就自动连上。配对后这个吊坠只认你的手机。") }
                 }
@@ -552,13 +553,22 @@ struct LinkSheet: View {
                 if pendant.boundID != nil {
                     Section {
                         LabeledContent("名字", value: pendant.name)
-                        LabeledContent("固件", value: pendant.fw ?? String(localized: "连上后显示"))
+                        Button { firmware = true } label: {
+                            LabeledContent("固件") {
+                                HStack(spacing: 6) {
+                                    Text(pendant.fw ?? String(localized: "连上后显示"))
+                                    if let v = FirmwareUpdater.newer(than: pendant.fw) { Text("可以升级到 \(v)").foregroundStyle(Color.accentColor) }
+                                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                }
+                            }
+                        }.foregroundStyle(.primary)
                         LabeledContent("加密", value: pendant.secure == true ? String(localized: "已加密 · 只认这台手机") : pendant.secure == false ? String(localized: "没加密（旧固件）") : "—")
                         LabeledContent("声音格式", value: String(localized: "Opus · 16 kHz · 每秒 100 包"))
                         Button("解除绑定", role: .destructive) { confirmUnbind = true }
                     } header: { Text("这个吊坠") } footer: { Text("解除绑定后吊坠会忘掉这台手机，可以给别人添加。解除时吊坠要开着、在手机旁边。") }
                 }
             }.navigationTitle("蓝牙连接").navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $firmware) { FirmwareSheet() }
             .confirmationDialog("解除和 \(pendant.name) 的绑定？", isPresented: $confirmUnbind, titleVisibility: .visible) {
                 Button("解除绑定", role: .destructive) { pendant.unbind() }
             } message: { Text("之后要再用它，得重新添加；还要到 iPhone 设置 → 蓝牙 里忽略它。") }

@@ -83,7 +83,7 @@ cd app/ios && ./configure.sh     # finds your Apple team, writes a private confi
 
 Pick your iPhone in Xcode and press ▶. Then scan the QR code from step 1 with the iPhone camera and tap "Open in Yuyin".
 
-**3. Pendant.** Flash `firmware/prebuilt/yuyin-1.0.4-yy3.uf2` (double-tap the reset button, then drag the file onto the `XIAO-SENSE` drive). Open the app: it finds the pendant and iOS asks to pair once. Details in [firmware/](firmware/README.md).
+**3. Pendant.** Flash `firmware/prebuilt/yuyin-1.0.4-yy5.uf2` (double-tap the reset button, then drag the file onto the `XIAO-SENSE` drive). Open the app: it finds the pendant and iOS asks to pair once. Details in [firmware/](firmware/README.md).
 
 **No pendant yet?** Long-press the title on **Today** for one second to load the demo day, or send a WAV file through your server with `.venv/bin/python tools/phone_sim.py --wav file.wav`.
 
@@ -184,7 +184,7 @@ I haven't measured it properly yet. From the current draw, a 250 mAh cell should
 
 - iPhone only, and you install the app yourself with Xcode. There is no App Store or TestFlight build.
 - The web dashboard (`/admin`) is in Chinese only for now.
-- If you lose the phone that owns the pendant, unpairing needs a USB re-flash.
+- While your phone is not connected to the pendant, anyone nearby can pair with it and listen. Switch it off when you leave it somewhere.
 - Some free Apple IDs can't sign HealthKit. Use `./configure.sh --no-health` and the app runs without Apple Watch data.
 
 ## Repository layout

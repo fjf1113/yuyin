@@ -35,7 +35,7 @@ body:
     attributes:
       label: Versions · 版本
       description: App version (Settings → About & demo), server version (first line of `doctor`), firmware version.
-      placeholder: app 0.17.4 · server 0.18 · firmware 1.0.4-yy3
+      placeholder: app 0.18.0 · server 0.18 · firmware 1.0.4-yy5
   - type: textarea
     id: logs
     attributes:

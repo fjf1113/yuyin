@@ -59,7 +59,8 @@ final class Pendant: NSObject, ObservableObject {
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var audio: CBCharacteristic?, batt: CBCharacteristic?, ctrl: CBCharacteristic?
-    private var want = true, isPaused = false
+    private var want = true, isPaused = false, yielding = false
+    private var refused = 0, prevID: UUID?, dropped: UUID?     // 0.18：吊坠不认这台手机时别循环重连，换回原来那个
     private var poll: Timer?
 
     init(store: ChunkStore) {
@@ -98,6 +99,17 @@ final class Pendant: NSObject, ObservableObject {
             self.central?.stopScan()
             if let p = self.peripheral { self.central.cancelPeripheralConnection(p) }
             self.set(.off)
+        }
+    }
+
+    /// 固件升级要用这条蓝牙：先放下，不再自动重连；升级完（或没成）再 connect()
+    func yieldForUpdate() {
+        want = false
+        q.async {
+            self.central?.stopScan()
+            if let p = self.peripheral { self.yielding = p.state != .disconnected; self.central.cancelPeripheralConnection(p) }
+            self.set(.off)
+            self.note(String(localized: "开始升级固件，先放下连接"), bad: false)
         }
     }
 
@@ -173,6 +185,8 @@ final class Pendant: NSObject, ObservableObject {
                 self.peripheral = nil; self.audio = nil; self.batt = nil; self.ctrl = nil
                 DispatchQueue.main.async { self.fw = nil; self.secure = nil }
             }
+            if self.boundID != id { self.prevID = self.boundID }
+            self.refused = 0; self.dropped = nil
             self.bindLocal(id)
             self.central?.stopScan()
             DispatchQueue.main.async { self.problem = nil }
@@ -275,6 +289,7 @@ extension Pendant: CBCentralManagerDelegate {
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        if p.identifier == dropped { dropped = nil; log("放下的吊坠断开了：\(p.identifier)"); return }
         guard p.identifier == boundID || boundID == nil else { log("换掉的吊坠断开了：\(p.identifier)"); return }
         log("断开原因：\(error?.localizedDescription ?? "无")")
         if let e = error as? CBError, e.code == .peerRemovedPairingInformation || e.code == .encryptionTimedOut {
@@ -315,7 +330,7 @@ extension Pendant: CBCentralManagerDelegate {
             set(.scanning)
             c.connect(p)
         } else {
-            note(String(localized: "你手动断开了"), bad: true)
+            if yielding { yielding = false } else { note(String(localized: "你手动断开了"), bad: true) }   // 升级固件时是我们自己放下的，那边已经记过了
             set(.off)
         }
     }
@@ -357,11 +372,34 @@ extension Pendant: CBPeripheralDelegate {
         log("订阅 \(ch.uuid.uuidString) = \(ch.isNotifying) err=\(error?.localizedDescription ?? "无")")
         if ch.uuid == Self.audioData {
             if let e = error as? CBATTError, e.code == .insufficientEncryption || e.code == .insufficientAuthentication {
-                DispatchQueue.main.async { self.problem = String(localized: "\(p.name ?? String(localized: "这个吊坠")) 没配上对：可能是没点「配对」，或者它已经绑定了别的手机（要先在那台手机的余音里解除绑定）。") }
+                refused += 1
+                if refused >= 2 { giveUp(p) } else {
+                    DispatchQueue.main.async { self.problem = String(localized: "\(p.name ?? String(localized: "这个吊坠")) 没配上对：可能是没点「配对」，或者它已经绑定了别的手机（要先在那台手机的余音里解除绑定）。") }
+                }
             } else if error == nil, ch.isNotifying {
+                refused = 0; prevID = nil
                 DispatchQueue.main.async { self.problem = nil }
             }
         }
+    }
+
+    /// 吊坠连着拒绝了这台手机两次（它认的是别的手机，或者一直没点「配对」）：不再连它。
+    /// 以前会一直「连上了 / 断开了」每 5 秒循环。换回原来绑定的那个；没有就回到「附近的吊坠」让用户挑
+    private func giveUp(_ p: CBPeripheral) {
+        let n = p.name ?? String(localized: "这个吊坠"), back = prevID
+        refused = 0; prevID = nil; dropped = p.identifier
+        peripheral = nil; audio = nil; batt = nil; ctrl = nil
+        store.endStream()
+        bindLocal(back)
+        central.cancelPeripheralConnection(p)
+        DispatchQueue.main.async {
+            self.fw = nil; self.secure = nil
+            self.problem = back != nil
+                ? String(localized: "\(n) 不认这台手机：它绑定的是别的手机（要先在那台手机的余音里解除绑定）。已换回你原来的吊坠。")
+                : String(localized: "\(n) 不认这台手机：它绑定的是别的手机（要先在那台手机的余音里解除绑定），或者你没点「配对」。已停止连它。")
+        }
+        note(String(localized: "\(n) 不认这台手机，不再连它"), bad: true)
+        search()
     }
 
     func peripheral(_ p: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {

@@ -9,17 +9,27 @@ options:
 configFiles:
   Debug: Config.xcconfig
   Release: Config.xcconfig
+packages:
+  NordicDFU:                               # Nordic's DFU library: the pendant's bootloader speaks legacy Nordic DFU
+    url: https://github.com/NordicSemiconductor/IOS-DFU-Library
+    from: 4.17.0
 targets:
   Yuyin:
     type: application
     platform: iOS
-    sources: [Yuyin]
+    sources:
+      - Yuyin
+      - path: ../../firmware/prebuilt      # the pendant firmware the app can install over Bluetooth (Firmware.swift)
+        includes: ["*.zip"]
+        buildPhase: resources
+    dependencies:
+      - package: NordicDFU
     info:
       path: Yuyin/Info.plist
       properties:
         CFBundleDisplayName: 余音
-        CFBundleShortVersionString: "0.17.4"
-        CFBundleVersion: "44"
+        CFBundleShortVersionString: "0.18.0"
+        CFBundleVersion: "45"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
