@@ -4,7 +4,7 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen & generate project
@@ -22,7 +22,7 @@ jobs:
       - name: Build unsigned iOS app
         working-directory: app/ios
         run: |
-          xcodebuild -project Yuyin.xcodeproj -scheme Yuyin -configuration Release \
+          xcodebuild -project Yuyin.xcodeproj -scheme Yuyin -configuration Debug \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
@@ -31,7 +31,7 @@ jobs:
         working-directory: app/ios
         run: |
           mkdir -p build/Payload
-          cp -R build/Build/Products/Release-iphoneos/Yuyin.app build/Payload/
+          cp -R build/Build/Products/Debug-iphoneos/Yuyin.app build/Payload/
           (cd build && zip -qry Yuyin.ipa Payload)
       - uses: actions/upload-artifact@v4
         with:
