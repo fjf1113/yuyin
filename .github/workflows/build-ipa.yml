@@ -1,0 +1,40 @@
+name: Build Unsigned IPA
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen & generate project
+        working-directory: app/ios
+        run: |
+          brew install xcodegen
+          printf '%s\n' \
+            'YUYIN_TEAM =' \
+            'YUYIN_BUNDLE_ID = com.molo.yuyin' \
+            'YUYIN_URL =' \
+            'YUYIN_TOKEN =' \
+            'YUYIN_ENTITLEMENTS = Yuyin/Yuyin-NoHealth.entitlements' \
+            > Config.xcconfig
+          xcodegen generate
+      - name: Build unsigned iOS app
+        working-directory: app/ios
+        run: |
+          xcodebuild -project Yuyin.xcodeproj -scheme Yuyin -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package Yuyin.ipa
+        working-directory: app/ios
+        run: |
+          mkdir -p build/Payload
+          cp -R build/Build/Products/Release-iphoneos/Yuyin.app build/Payload/
+          (cd build && zip -qry Yuyin.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Yuyin-ipa
+          path: app/ios/build/Yuyin.ipa
+          retention-days: 14
