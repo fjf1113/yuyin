@@ -1,10 +1,11 @@
+import Combine
 import CoreBluetooth
 import Foundation
+import UIKit
 
-/// 和吊坠的蓝牙连接。吊坠的固件是 Omi DevKit 1 的 Friend 1.0.4：
-/// 订阅声音特征它就开麦克风、灯变蓝；取消订阅它就停、灯变红。
+/// 和吊坠的蓝牙连接。支持 CoreBluetooth 后台状态恢复、持久化用户连接/暂停意图、零空窗后台重连与音频流健康对账。
 final class Pendant: NSObject, ObservableObject {
-    enum Link { case off, bluetoothOff, denied, unsupported, scanning, connecting, connected }
+    enum Link: String { case off, bluetoothOff, denied, unsupported, scanning, connecting, connected }
     struct Event: Identifiable { let id = UUID(); let at: Date; let text: String; let bad: Bool }
 
     static let audioService = CBUUID(string: "19B10000-E8F2-537E-4F6C-D104768A1214")
@@ -17,9 +18,11 @@ final class Pendant: NSObject, ObservableObject {
     static let disService = CBUUID(string: "180A")
     static let fwRevision = CBUUID(string: "2A26")
 
-    /// 附近扫到的吊坠（还没绑定时给用户挑）。owned = 已经绑定了某台手机；secure = 余音固件（加密），false = 旧的 Friend 固件
+    private static let desiredConnectionKey = "molo.pendant.desiredConnection"
+    private static let desiredListeningKey = "molo.pendant.desiredListening"
+    private static let userUnboundKey = "molo.pendant.userUnbound"
+
     struct Nearby: Identifiable, Equatable { let id: UUID; var name: String; var rssi: Int; var owned: Bool; var secure: Bool }
-    /// 余音固件广播里的厂商数据：FF FF 59 [版本<<4 | 已绑定] [地址后 3 字节]
     static func parseAdv(_ d: Data?) -> (owned: Bool, tail: String)? {
         guard let d, d.count >= 4, d[d.startIndex] == 0xFF, d[d.startIndex + 1] == 0xFF, d[d.startIndex + 2] == 0x59 else { return nil }
         let b = [UInt8](d)
@@ -27,12 +30,12 @@ final class Pendant: NSObject, ObservableObject {
     }
 
     @Published var link: Link = .off
-    @Published var battery: Int?              // 显示用的电量（平滑过；充电时是估计的真实电量）。原始读数在 rawBattery
+    @Published var battery: Int?
     @Published var rawBattery: Int?
-    @Published var charging = false           // 0.12.2：读数在涨 = 在充电（固件不告诉我们插没插 USB）
+    @Published var charging = false
     @Published var chargeFull = false
-    @Published var chargeLeft: Int?           // 还要几分钟充满
-    @Published var batteryBouncing = false    // 读数来回跳：电池没接上（充电时开关没开）
+    @Published var chargeLeft: Int?
+    @Published var batteryBouncing = false
     private var gauge = BatteryGauge.load()
     @Published var rssi: Int?
     @Published var since: Date?
@@ -40,91 +43,270 @@ final class Pendant: NSObject, ObservableObject {
     @Published var name = "Friend"
     @Published var drops = 0
     @Published var events: [Event] = []
-    /// 绑定的是哪一个吊坠（系统给的蓝牙标识，同一台手机上不变）。没绑定时不自动连，等用户在「附近的吊坠」里点
     @Published var boundID: UUID? = UserDefaults.standard.string(forKey: "pendantID").flatMap(UUID.init)
     @Published var nearby: [Nearby] = []
     @Published var fw: String?
-    @Published var secure: Bool?               // 连着的这个是不是余音加密固件
-    @Published var problem: String?            // 配对出问题时给用户的一句话
-    /// 0.11：上次连着是什么时候、那时电量多少（断开后设备页照样能说「上次 62% · 12 分钟前断开」）。存在手机里，重开 App 也在。
+    @Published var secure: Bool?
+    @Published var problem: String?
     @Published var lastSeen: Date? = UserDefaults.standard.object(forKey: "pendantSeen") as? Date
     @Published var lastBattery: Int? = UserDefaults.standard.object(forKey: "pendantBattery") as? Int
-    /// 0.12.1：诊断记录（连上 / 断开带原因和断开前的信号 / 暂停 / 每次电量 / 每分钟信号）交给 ContextCollector 传回家，用来查焊点和续航
+
+    /// 诊断记录回调交给 ContextCollector
     var onDiag: (([String: Any]) -> Void)?
+    /// 意外断连时回调（传递在 ChunkStore 串行队列内严格封尾并推进前的旧 streamGen，杜绝 P1-09 快速重连竞态）
+    var onUnexpectedDisconnect: ((UInt64) -> Void)?
+    /// 用户录音意图变化回调（true = 期望录音，false = 手动暂停/断开/解绑/升级）
+    var onDesiredRecordingChanged: ((Bool) -> Void)?
+
     private var lastDiagBat: Int?, lastDiagRssi = Date.distantPast
 
     private let store: ChunkStore
     private let q = DispatchQueue(label: "yuyin.ble")
-    private var timeouts: [Date] = []                   // 最近几次「连上又超时掉了」（0.16.2）
+    private var started = false
+    private var timeouts: [Date] = []
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var audio: CBCharacteristic?, batt: CBCharacteristic?, ctrl: CBCharacteristic?
-    private var want = true, isPaused = false, yielding = false
-    private var refused = 0, prevID: UUID?, dropped: UUID?     // 0.18：吊坠不认这台手机时别循环重连，换回原来那个
-    private var poll: Timer?
+
+    // 所有核心蓝牙状态统一在 q 上读写，并持久化用户连接/暂停意图
+    private var boundIDInternal: UUID?
+    private var bindGen: UInt64 = 0
+    private var want: Bool
+    private var isPaused: Bool
+    private var yielding = false
+    private var isForeground = true
+    private var nearbyScanActive = false
+    private var linkInternal: Link = .off
+    private var batteryInternal: Int?
+    private var rssiInternal: Int?
+    private var lastSeenInternal: Date? = UserDefaults.standard.object(forKey: "pendantSeen") as? Date
+    private var refused = 0, prevID: UUID?, dropped: UUID?
+
+    // P0-06 + P1-08：分离「期望有音频起点」与「最近收到有效音频时间」，覆盖后台恢复已订阅却无流场景
+    private var expectedAudioSince: Date?
+    private var lastValidAudioAt: Date?
+    private var lastRecoveryAttemptAt: Date?
+    private var audioStallRecoveries = 0
+    private var poll: DispatchSourceTimer?
+    private var pollTick = 0
+
+    // 线程安全不可变原子快照（供 ChunkStore 后台队列读取，绝不跨线程读 @Published）
+    private let snapshotBox = Atomic<(recordingState: String, pendantLink: String, pendantBattery: Int?)>(("unknown", "off", nil))
+
+    func syncSnapshot() -> (recordingState: String, pendantLink: String, pendantBattery: Int?) {
+        snapshotBox.value
+    }
+
+    var wantsActiveRecording: Bool {
+        let d = UserDefaults.standard
+        let w = d.object(forKey: Self.desiredConnectionKey) as? Bool ?? true
+        let l = d.object(forKey: Self.desiredListeningKey) as? Bool ?? true
+        return w && l && boundID != nil
+    }
 
     init(store: ChunkStore) {
         self.store = store
+        let d = UserDefaults.standard
+        let savedWant = d.object(forKey: Self.desiredConnectionKey) as? Bool ?? true
+        let savedListening = d.object(forKey: Self.desiredListeningKey) as? Bool ?? true
+        self.want = savedWant
+        self.isPaused = !savedListening
+        self.boundIDInternal = d.string(forKey: "pendantID").flatMap(UUID.init)
         super.init()
-        if Config.demo {                                   // 模拟器里没有蓝牙，演示用
-            link = .connected; battery = Config.arg("-demobat").map { Int($0) } ?? 77; rssi = -54; since = Date().addingTimeInterval(-8040)     // -demobat 1：看快没电时的样子
+        self.paused = !savedListening
+
+        if Config.demo {
+            link = .connected; battery = Config.arg("-demobat").map { Int($0) } ?? 77; rssi = -54; since = Date().addingTimeInterval(-8040)
+            snapshotBox.value = ("recording", "connected", battery)
             return
         }
-        if let b = Config.arg("-chargefrom"), let at = Config.arg("-chargeat") { gauge.seedCharging(base: Int(b), at: at); gauge.save() }     // 调试：已经在充电了
-        if let v = Config.arg("-batteryshown") { gauge.seedUnplugged(Int(v), at: Config.arg("-unplugat") ?? Date().timeIntervalSince1970); gauge.save() }   // 调试：刚拔掉，现在是多少
+        if let b = Config.arg("-chargefrom"), let at = Config.arg("-chargeat") { gauge.seedCharging(base: Int(b), at: at); gauge.save() }
+        if let v = Config.arg("-batteryshown") { gauge.seedUnplugged(Int(v), at: Config.arg("-unplugat") ?? Date().timeIntervalSince1970); gauge.save() }
         applyGauge()
-        let a = ProcessInfo.processInfo.arguments            // 截图、调试用：-link off|scanning|bluetoothOff [-seen 分钟前] [-lastbat 62]
+        let a = ProcessInfo.processInfo.arguments
         if let i = a.firstIndex(of: "-link"), i + 1 < a.count {
             link = ["off": .off, "scanning": .scanning, "bluetoothOff": .bluetoothOff, "denied": .denied][a[i + 1]] ?? .off
             if let m = Config.arg("-seen") { lastSeen = Date().addingTimeInterval(-m * 60) }
             if let b = Config.arg("-lastbat") { lastBattery = Int(b) }
             return
         }
-        central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: "yuyin.central"])
-        poll = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] t in
-            guard let self else { return }
-            self.q.async {
-                guard let p = self.peripheral, p.state == .connected else { return }
-                p.readRSSI()
-                if Int(t.fireDate.timeIntervalSince1970) % 60 < 5, let b = self.batt { p.readValue(for: b) }
-            }
+        updateSnapshotLocked()
+    }
+
+    /// 在 AppModel 完成所有回调安装后再启动 CoreBluetooth 与健康轮询
+    func start() {
+        guard !Config.demo else { return }
+        let a = ProcessInfo.processInfo.arguments
+        if a.contains("-link") { return }
+        q.async {
+            guard !self.started else { return }
+            self.started = true
+            self.central = CBCentralManager(delegate: self, queue: self.q, options: [CBCentralManagerOptionRestoreIdentifierKey: "yuyin.central"])
+            let t = DispatchSource.makeTimerSource(queue: self.q)
+            t.schedule(deadline: .now() + 5, repeating: 5)
+            t.setEventHandler { [weak self] in self?.healthPollTick() }
+            t.resume()
+            self.poll = t
         }
     }
 
-    func connect() { want = true; q.async { self.search() } }
+    private func updateSnapshotLocked() {
+        let rec: String = {
+            if !want || isPaused || yielding { return "paused" }
+            guard linkInternal == .connected else { return "disconnected" }
+            if let last = lastValidAudioAt, Date().timeIntervalSince(last) <= 60 {
+                return "recording"
+            }
+            return "disconnected"
+        }()
+        snapshotBox.value = (rec, linkInternal.rawValue, batteryInternal)
+    }
+
+    private func persistIntentLocked() {
+        let d = UserDefaults.standard
+        d.set(want, forKey: Self.desiredConnectionKey)
+        d.set(!isPaused, forKey: Self.desiredListeningKey)
+        updateSnapshotLocked()
+        let active = want && !isPaused && !yielding && boundIDInternal != nil
+        let cb = onDesiredRecordingChanged
+        DispatchQueue.main.async { cb?(active) }
+    }
+
+    func connect() {
+        q.async {
+            self.want = true
+            self.yielding = false
+            self.persistIntentLocked()
+            self.reconcileConnection(reason: "manual_connect")
+        }
+    }
 
     func disconnect() {
-        want = false
         q.async {
+            self.want = false
+            self.expectedAudioSince = nil
+            self.lastValidAudioAt = nil
+            self.persistIntentLocked()
             self.central?.stopScan()
-            if let p = self.peripheral { self.central.cancelPeripheralConnection(p) }
+            if let p = self.peripheral { self.central?.cancelPeripheralConnection(p) }
+            self.store.endStream()
             self.set(.off)
         }
     }
 
-    /// 固件升级要用这条蓝牙：先放下，不再自动重连；升级完（或没成）再 connect()
     func yieldForUpdate() {
-        want = false
         q.async {
+            self.want = false
+            self.yielding = true
+            self.expectedAudioSince = nil
+            self.lastValidAudioAt = nil
+            self.persistIntentLocked()
             self.central?.stopScan()
-            if let p = self.peripheral { self.yielding = p.state != .disconnected; self.central.cancelPeripheralConnection(p) }
+            if let p = self.peripheral {
+                self.central?.cancelPeripheralConnection(p)
+            }
+            self.store.endStream()
             self.set(.off)
             self.note(String(localized: "开始升级固件，先放下连接"), bad: false)
         }
     }
 
-    /// 暂停 = 取消订阅，吊坠的麦克风就关了。
     func setPaused(_ on: Bool) {
         q.async {
             self.isPaused = on
-            if let p = self.peripheral, let a = self.audio { p.setNotifyValue(!on, for: a) }
-            if on { self.store.endStream() }
-            DispatchQueue.main.async { self.paused = on; self.note(on ? String(localized: "暂停了") : String(localized: "继续听"), bad: false) }
+            if on {
+                self.expectedAudioSince = nil
+                self.lastValidAudioAt = nil
+            } else {
+                self.audioStallRecoveries = 0
+                if self.peripheral?.state == .connected { self.expectedAudioSince = Date() }
+            }
+            self.persistIntentLocked()
+            if let p = self.peripheral, p.state == .connected, let a = self.audio {
+                p.setNotifyValue(!on, for: a)
+            }
+            if on {
+                self.store.endStream()
+            } else {
+                self.reconcileConnection(reason: "resume")
+            }
+            DispatchQueue.main.async {
+                self.paused = on
+                self.note(on ? String(localized: "暂停了") : String(localized: "继续听"), bad: false)
+            }
             self.onDiag?(["ev": on ? "pause" : "resume"])
         }
     }
 
+    /// P1-06：交由 reconcileConnection 统一决策扫描策略，绝不在关闭设置页时误杀降级重连扫描
+    func setNearbyScanning(_ active: Bool) {
+        q.async {
+            self.nearbyScanActive = active
+            self.reconcileConnection(reason: active ? "nearby_open" : "nearby_close")
+        }
+    }
+
+    func onEnterForeground() {
+        q.async {
+            self.isForeground = true
+            self.reconcileConnection(reason: "foreground")
+        }
+    }
+
+    func onEnterBackground() {
+        q.async {
+            self.isForeground = false
+            self.reconcileConnection(reason: "background")
+        }
+    }
+
+    private func healthPollTick() {
+        pollTick += 1
+        guard let p = peripheral, p.state == .connected else { return }
+        p.readRSSI()
+        if pollTick % 12 == 0, let b = batt { p.readValue(for: b) }
+        updateSnapshotLocked()
+
+        // P0-06 + P1-08：把 45 秒无有效音频超时判断提升到特征分支之前，覆盖服务发现失败、isNotifying 持续 false、已订阅无流全场景
+        if want && !isPaused && !yielding && p.identifier == boundIDInternal {
+            if expectedAudioSince == nil { expectedAudioSince = Date() }
+            if let ref = lastValidAudioAt ?? expectedAudioSince, Date().timeIntervalSince(ref) > 45 {
+                if let lastRec = lastRecoveryAttemptAt, Date().timeIntervalSince(lastRec) < 20 { return }
+                lastRecoveryAttemptAt = Date()
+                store.endStream()
+                if audioStallRecoveries < 2, let a = audio {
+                    audioStallRecoveries += 1
+                    expectedAudioSince = Date()
+                    lastValidAudioAt = nil
+                    log("⚠️ 吊坠已连接但超过 45 秒无有效音频帧，重新订阅修复（第 \(audioStallRecoveries) 次）")
+                    p.setNotifyValue(false, for: a)
+                    p.setNotifyValue(true, for: a)
+                } else {
+                    audioStallRecoveries = 0
+                    expectedAudioSince = nil
+                    lastValidAudioAt = nil
+                    log("⚠️ 音频流持续停滞或无法订阅，触发重连修复")
+                    onDiag?(["ev": "audio_stall_reconnect"])
+                    central.cancelPeripheralConnection(p)
+                }
+                return
+            }
+            if audio == nil {
+                reconcileConnection(reason: "missing_audio_char")
+            } else if let a = audio, !a.isNotifying {
+                log("⚠️ 检测到音频特征未订阅，自动恢复订阅")
+                p.setNotifyValue(true, for: a)
+            }
+        }
+    }
+
     private func set(_ l: Link) {
+        if linkInternal == .connected || l == .connected {
+            lastSeenInternal = Date()
+        }
+        if l != .connected { rssiInternal = nil }
+        linkInternal = l
+        updateSnapshotLocked()
         log("蓝牙状态 → \(l)")
         DispatchQueue.main.async {
             if self.link == .connected || l == .connected { self.seen() }
@@ -132,83 +314,212 @@ final class Pendant: NSObject, ObservableObject {
             if l != .connected { self.since = nil; self.rssi = nil }
         }
     }
-    /// 把电量的判断交给界面：充电中用估计值，平时用平滑后的值
+
     private func applyGauge() {
         let g = gauge
         let b = g.charging ? g.estimate : g.shown
         if battery != b { battery = b }
+        q.async { self.batteryInternal = b; self.updateSnapshotLocked() }
         if charging != g.charging { charging = g.charging }
         if chargeFull != g.full { chargeFull = g.full }
         if chargeLeft != g.minutesToFull { chargeLeft = g.minutesToFull }
         if batteryBouncing != g.bouncing { batteryBouncing = g.bouncing }
     }
 
-    /// 记下「这时候还连着」：连上、断开、每次读电量时
     private func seen() {
         lastSeen = Date(); UserDefaults.standard.set(lastSeen, forKey: "pendantSeen")
         if let b = battery { lastBattery = b; UserDefaults.standard.set(b, forKey: "pendantBattery") }
     }
+
     private func note(_ text: String, bad: Bool) {
         log((bad ? "⚠️ " : "") + text)
-        DispatchQueue.main.async { self.events.insert(Event(at: Date(), text: text, bad: bad), at: 0); if self.events.count > 60 { self.events.removeLast() } }
+        DispatchQueue.main.async {
+            self.events.insert(Event(at: Date(), text: text, bad: bad), at: 0)
+            if self.events.count > 60 { self.events.removeLast() }
+        }
     }
 
-    private func search() {
-        guard let central, central.state == .poweredOn, want else { return }
-        if boundID == nil, let p = peripheral {            // 0.13 以前的版本没存绑定：系统恢复回来的那个就是用户的吊坠
-            bindLocal(p.identifier)
-        }
-        if let id = boundID, let p = peripheral?.identifier == id ? peripheral : central.retrievePeripherals(withIdentifiers: [id]).first {
-            peripheral = p; p.delegate = self
-            if p.state == .connected { centralManager(central, didConnect: p); return }
-            set(.scanning); central.connect(p)             // 记得这个吊坠：系统会一直等它出现，回到附近自动连上
-            // 同时扫一下附近：绑定的那个不在时，「蓝牙连接」页能列出别的吊坠让用户换
-            central.scanForPeripherals(withServices: [Self.audioService], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+    /// 统一状态对账：willRestoreState / poweredOn / didConnect / didModifyServices / foreground / background / sheet_close
+    private func reconcileConnection(reason: String) {
+        guard let central, central.state == .poweredOn else { return }
+        guard want, !yielding else {
+            central.stopScan()
             return
         }
-        set(.scanning)                                     // 没绑定：扫附近的吊坠，列出来让用户挑
-        central.scanForPeripherals(withServices: [Self.audioService], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+
+        let wantBrowseScan = isForeground && nearbyScanActive
+
+        if let id = boundIDInternal {
+            let p: CBPeripheral? = (peripheral?.identifier == id ? peripheral : nil)
+                ?? central.retrievePeripherals(withIdentifiers: [id]).first
+            if let p {
+                peripheral = p
+                p.delegate = self
+                switch p.state {
+                case .connected:
+                    central.stopScan()
+                    if !isPaused && expectedAudioSince == nil {
+                        expectedAudioSince = Date()
+                    }
+                    if linkInternal != .connected {
+                        set(.connected)
+                        DispatchQueue.main.async {
+                            if self.since == nil { self.since = Date() }
+                            if let n = p.name { self.name = n }
+                        }
+                    }
+                    ensureServicesAndCharacteristics(p)
+                case .connecting:
+                    set(.connecting)
+                    if wantBrowseScan {
+                        central.scanForPeripherals(withServices: [Self.audioService], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+                    } else {
+                        central.stopScan()
+                    }
+                default:
+                    set(.scanning)
+                    central.connect(p, options: nil)
+                    if wantBrowseScan {
+                        central.scanForPeripherals(withServices: [Self.audioService], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+                    } else {
+                        central.stopScan()
+                    }
+                }
+                return
+            }
+            // retrievePeripherals 未命中：用纯服务 UUID 扫描降级找回（始终保留，不受关闭设置页影响）
+            set(.scanning)
+            central.scanForPeripherals(
+                withServices: [Self.audioService],
+                options: wantBrowseScan ? [CBCentralManagerScanOptionAllowDuplicatesKey: true] : nil
+            )
+            return
+        }
+
+        // 未绑定任何吊坠：前台扫描供用户选择，后台停扫省电
+        if isForeground {
+            set(.scanning)
+            central.scanForPeripherals(
+                withServices: [Self.audioService],
+                options: wantBrowseScan ? [CBCentralManagerScanOptionAllowDuplicatesKey: true] : nil
+            )
+        } else {
+            central.stopScan()
+            set(.off)
+        }
     }
 
-    private func bindLocal(_ id: UUID?) {
-        UserDefaults.standard.set(id?.uuidString, forKey: "pendantID")
-        DispatchQueue.main.async { self.boundID = id; if id != nil { self.nearby = [] } }
-        boundID = id
+    private func ensureServicesAndCharacteristics(_ p: CBPeripheral) {
+        let services = p.services ?? []
+        let hasAudioSvc = services.contains { $0.uuid == Self.audioService }
+        if !hasAudioSvc {
+            p.discoverServices([Self.audioService, Self.batteryService, Self.ctrlService, Self.disService])
+            return
+        }
+        for s in services {
+            if let chs = s.characteristics, !chs.isEmpty {
+                bindCharacteristics(p, chs)
+            } else {
+                p.discoverCharacteristics(nil, for: s)
+            }
+        }
     }
 
-    /// 用户在「附近的吊坠」里点了一个：记住它并连上。第一次连余音固件时 iPhone 会弹「蓝牙配对请求」，点「配对」
+    private func bindCharacteristics(_ p: CBPeripheral, _ chs: [CBCharacteristic]) {
+        for ch in chs {
+            if ch.uuid == Self.audioData {
+                audio = ch
+                if !isPaused && want {
+                    if expectedAudioSince == nil { expectedAudioSince = Date() }
+                    if !ch.isNotifying {
+                        p.setNotifyValue(true, for: ch)
+                    }
+                } else if isPaused && ch.isNotifying {
+                    p.setNotifyValue(false, for: ch)
+                }
+            }
+            if ch.uuid == Self.ctrlChar {
+                ctrl = ch
+                DispatchQueue.main.async { self.secure = true }
+            }
+            if ch.uuid == Self.fwRevision {
+                p.readValue(for: ch)
+            }
+            if ch.uuid == Self.batteryLevel {
+                batt = ch
+                p.readValue(for: ch)
+                if ch.properties.contains(.notify) && !ch.isNotifying {
+                    p.setNotifyValue(true, for: ch)
+                }
+            }
+        }
+    }
+
+    private func bindLocalLocked(_ id: UUID?, explicitUnbind: Bool = false) {
+        bindGen &+= 1
+        boundIDInternal = id
+        let d = UserDefaults.standard
+        d.set(id?.uuidString, forKey: "pendantID")
+        if id != nil {
+            d.set(false, forKey: Self.userUnboundKey)
+        } else if explicitUnbind {
+            d.set(true, forKey: Self.userUnboundKey)
+        }
+        DispatchQueue.main.async {
+            self.boundID = id
+            if id != nil { self.nearby = [] }
+        }
+        persistIntentLocked()
+    }
+
     func bind(_ id: UUID) {
-        want = true
         q.async {
-            if let old = self.peripheral, old.identifier != id {   // 换吊坠：先放下原来那个（不管连没连上）
+            self.want = true
+            self.yielding = false
+            if let old = self.peripheral, old.identifier != id {
+                self.dropped = old.identifier
                 self.central?.cancelPeripheralConnection(old)
                 self.peripheral = nil; self.audio = nil; self.batt = nil; self.ctrl = nil
+                self.expectedAudioSince = nil; self.lastValidAudioAt = nil
                 DispatchQueue.main.async { self.fw = nil; self.secure = nil }
             }
-            if self.boundID != id { self.prevID = self.boundID }
-            self.refused = 0; self.dropped = nil
-            self.bindLocal(id)
+            if self.boundIDInternal != id { self.prevID = self.boundIDInternal }
+            self.refused = 0
+            self.bindLocalLocked(id)
             self.central?.stopScan()
             DispatchQueue.main.async { self.problem = nil }
             self.note(String(localized: "添加吊坠，等你在弹窗里点「配对」"), bad: false)
-            self.search()
+            self.reconcileConnection(reason: "bind")
         }
     }
 
-    /// 解除绑定：让吊坠忘掉这台手机（它就重新可以被别人添加），手机也忘掉它
+    /// P1-07：立即从连接状态移除旧 peripheral，仅由局部变量发送解绑指令并延迟断开，杜绝 1 秒内关闭设置页误重绑
     func unbind() {
         q.async {
-            if let p = self.peripheral, p.state == .connected, let c = self.ctrl {
+            let oldP = self.peripheral
+            let oldCtrl = self.ctrl
+            let oldID = self.boundIDInternal ?? oldP?.identifier
+            self.dropped = oldID
+            self.peripheral = nil
+            self.audio = nil
+            self.batt = nil
+            self.ctrl = nil
+            self.expectedAudioSince = nil
+            self.lastValidAudioAt = nil
+            self.store.endStream()
+            self.bindLocalLocked(nil, explicitUnbind: true)
+            let myGen = self.bindGen
+            if let p = oldP, p.state == .connected, let c = oldCtrl {
                 p.writeValue(Data([0x01]), for: c, type: .withResponse)
             }
             self.q.asyncAfter(deadline: .now() + 1.0) {
-                if let p = self.peripheral { self.central?.cancelPeripheralConnection(p) }
-                self.peripheral = nil; self.audio = nil; self.batt = nil; self.ctrl = nil
-                self.bindLocal(nil)
+                if let p = oldP { self.central?.cancelPeripheralConnection(p) }
+                guard myGen == self.bindGen else { return }
                 DispatchQueue.main.async { self.fw = nil; self.secure = nil; self.name = "—" }
                 self.note(String(localized: "解除了绑定。要再添加同一个吊坠，先到 iPhone 设置 → 蓝牙 里忽略它"), bad: false)
                 self.want = true
-                self.search()
+                self.persistIntentLocked()
+                self.reconcileConnection(reason: "unbind")
             }
         }
     }
@@ -218,7 +529,7 @@ extension Pendant: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ c: CBCentralManager) {
         log("手机蓝牙 state=\(c.state.rawValue)")
         switch c.state {
-        case .poweredOn: search()
+        case .poweredOn: reconcileConnection(reason: "poweredOn")
         case .poweredOff: set(.bluetoothOff)
         case .unauthorized: set(.denied)
         case .unsupported: set(.unsupported)
@@ -228,28 +539,49 @@ extension Pendant: CBCentralManagerDelegate {
 
     func centralManager(_ c: CBCentralManager, willRestoreState dict: [String: Any]) {
         let ps = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        log("CoreBluetooth 状态恢复：\(ps.count) 个外设，want=\(want)，paused=\(isPaused)")
         for p in ps {
-            if boundID == nil || p.identifier == boundID { if peripheral == nil { peripheral = p; p.delegate = self } }
-            else { log("系统恢复了不是绑定的吊坠，放掉：\(p.identifier)"); c.cancelPeripheralConnection(p) }   // 换过吊坠：旧的那个别再占着
+            if !want || yielding {
+                c.cancelPeripheralConnection(p)
+                continue
+            }
+            let userUnbound = UserDefaults.standard.bool(forKey: Self.userUnboundKey)
+            if (boundIDInternal == nil && !userUnbound) || p.identifier == boundIDInternal {
+                if boundIDInternal == nil {
+                    // 仅兼容 0.13 以前从未手动解绑且未保存 pendantID 的升级恢复
+                    bindLocalLocked(p.identifier)
+                }
+                if peripheral == nil {
+                    peripheral = p
+                    p.delegate = self
+                }
+            } else {
+                log("系统恢复了不是绑定的吊坠，放掉：\(p.identifier)")
+                c.cancelPeripheralConnection(p)
+            }
+        }
+        if c.state == .poweredOn {
+            reconcileConnection(reason: "willRestoreState")
         }
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
         let adv = Self.parseAdv(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
         let nm = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? (adv.map { "Yuyin-" + $0.tail.suffix(4) } ?? "Friend")
-        if let id = boundID, p.identifier == id {          // 绑定的那个出现了（retrieve 没拿到时走这里）
+        if let id = boundIDInternal, p.identifier == id {
             log("扫到绑定的吊坠 \(nm)")
             c.stopScan()
             peripheral = p; p.delegate = self
             DispatchQueue.main.async { self.name = nm; self.rssi = rssi.intValue }
-            set(.connecting); c.connect(p)
+            set(.connecting); c.connect(p, options: nil)
             return
         }
         guard rssi.intValue < 0 else { return }
-        if boundID == nil, adv == nil, lastSeen != nil, rssi.intValue > -70 {   // 升级前用过的旧固件吊坠：照旧自动连上并记住
-            bindLocal(p.identifier); c.stopScan(); peripheral = p; p.delegate = self
+        let userUnbound = UserDefaults.standard.bool(forKey: Self.userUnboundKey)
+        if boundIDInternal == nil, !userUnbound, adv == nil, lastSeenInternal != nil, rssi.intValue > -70, dropped != p.identifier {
+            bindLocalLocked(p.identifier); c.stopScan(); peripheral = p; p.delegate = self
             DispatchQueue.main.async { self.name = nm }
-            set(.connecting); c.connect(p)
+            set(.connecting); c.connect(p, options: nil)
             return
         }
         let n = Nearby(id: p.identifier, name: nm, rssi: rssi.intValue, owned: adv?.owned ?? false, secure: adv != nil)
@@ -260,14 +592,20 @@ extension Pendant: CBCentralManagerDelegate {
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
-        if let id = boundID, p.identifier != id {           // 连上的不是绑定的那个（换吊坠前留下的连接）：马上放掉，别占着它
-            log("连上的不是绑定的吊坠，断开：\(p.identifier)")
+        // P1-07：未绑定任何吊坠（boundIDInternal == nil）或与当前绑定不符时，立即断开
+        guard let id = boundIDInternal, p.identifier == id, want, !yielding else {
+            log("连上的不是当前绑定的吊坠或已暂停，断开：\(p.identifier)")
             c.cancelPeripheralConnection(p)
             return
         }
         c.stopScan()
+        peripheral = p
+        p.delegate = self
+        audioStallRecoveries = 0
+        expectedAudioSince = isPaused ? nil : Date()
+        lastValidAudioAt = nil
         let pid = p.identifier.uuidString
-        DispatchQueue.main.async {                           // 换了吊坠：电量记录从头算（12-02 用户：换成新吊坠后显示「充电中」，其实是上一个在充）
+        DispatchQueue.main.async {
             if self.gauge.owner != pid {
                 if self.gauge.owner != nil { log("换了吊坠，电量记录重来") }
                 var g = BatteryGauge(); g.owner = pid; self.gauge = g; g.save()
@@ -283,14 +621,21 @@ extension Pendant: CBCentralManagerDelegate {
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        guard p.identifier == boundID else { return }
+        guard let id = boundIDInternal, p.identifier == id else { return }
         note(String(localized: "没连上，再试：\(error?.localizedDescription ?? "")"), bad: true)
-        if want { set(.scanning); c.connect(p) }
+        if want && !yielding && c.state == .poweredOn {
+            set(.scanning)
+            c.connect(p, options: nil)
+        }
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         if p.identifier == dropped { dropped = nil; log("放下的吊坠断开了：\(p.identifier)"); return }
-        guard p.identifier == boundID || boundID == nil else { log("换掉的吊坠断开了：\(p.identifier)"); return }
+        // P1-07：严格要求已绑定且匹配当前 boundIDInternal，禁止解绑后迟到回调误重连旧设备
+        guard let id = boundIDInternal, p.identifier == id else {
+            log("非当前绑定吊坠断开，忽略：\(p.identifier)")
+            return
+        }
         log("断开原因：\(error?.localizedDescription ?? "无")")
         if let e = error as? CBError, e.code == .peerRemovedPairingInformation || e.code == .encryptionTimedOut {
             let n = p.name ?? String(localized: "这个吊坠")
@@ -298,115 +643,129 @@ extension Pendant: CBCentralManagerDelegate {
         }
         let ns = error as NSError?
         var d: [String: Any] = ["ev": "down", "err": ns?.code ?? 0, "msg": ns?.localizedDescription ?? "", "manual": !want]
-        if let r = rssi { d["rssi"] = r }                    // 断开前最后一次的信号：很弱 = 走远了；很强却断了 = 吊坠自己掉电重启（焊点）
-        if let b = battery { d["bat"] = b }
+        if let r = rssiInternal { d["rssi"] = r }
+        if let b = batteryInternal { d["bat"] = b }
         onDiag?(d)
-        store.endStream()
+        let notifyUnexpected = want && !yielding && !isPaused
+        if notifyUnexpected {
+            let cb = onUnexpectedDisconnect
+            // P1-09：在 ChunkStore.q 内原子封尾旧流并递增 streamGen，彻底消除快速重连尾包误续期竞态
+            store.endStreamAndAdvanceGen { oldGen in
+                DispatchQueue.main.async { cb?(oldGen) }
+            }
+        } else {
+            store.endStream()
+        }
         audio = nil; batt = nil; ctrl = nil
-        if want {
+        expectedAudioSince = nil
+        lastValidAudioAt = nil
+
+        if want && !yielding {
             DispatchQueue.main.async { self.drops += 1 }
-            // 0.16.2（12-07）：吊坠没电后刚插上充电那几分钟，连上 20 秒就超时掉、马上又连上又掉（信号 -90），用户手动断开再连才好。
-            // 3 分钟里超时掉了 3 次：照手动那样做——放掉这条连接，停 3 秒，重新扫一遍，扫到了再连
             if (error as? CBError)?.code == .connectionTimeout {
                 timeouts = timeouts.filter { Date().timeIntervalSince($0) < 180 } + [Date()]
-            }
-            if timeouts.count >= 3 {
-                timeouts = []
-                note(String(localized: "连上又掉了 3 次（信号弱，或吊坠刚开机），停 3 秒重新找一遍"), bad: true)
-                onDiag?(["ev": "reset"])
-                set(.scanning)
-                c.cancelPeripheralConnection(p)
-                q.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    guard let self, self.want else { return }
-                    c.stopScan()
-                    c.scanForPeripherals(withServices: [Self.audioService], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])   // 扫到绑定的那个就连（didDiscover）
-                    self.q.asyncAfter(deadline: .now() + 12) {          // 12 秒还没扫到（广播没带服务号）：照常按记住的那个直接连
-                        if self.want, self.peripheral?.state != .connected, self.peripheral?.state != .connecting { self.search() }
-                    }
+                if timeouts.count >= 3 {
+                    timeouts = []
+                    onDiag?(["ev": "reset_direct_reconnect"])
+                    note(String(localized: "连续超时 3 次，保持系统后台持续重连"), bad: true)
                 }
-                return
             }
             note(String(localized: "断开了，在等它回来"), bad: true)
             set(.scanning)
-            c.connect(p)
+            if c.state == .poweredOn && p.state == .disconnected {
+                c.connect(p, options: nil)
+            }
         } else {
-            if yielding { yielding = false } else { note(String(localized: "你手动断开了"), bad: true) }   // 升级固件时是我们自己放下的，那边已经记过了
+            if yielding { yielding = false } else { note(String(localized: "你手动断开了"), bad: true) }
             set(.off)
         }
     }
 }
 
 extension Pendant: CBPeripheralDelegate {
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        guard p.identifier == boundIDInternal else { return }
+        log("吊坠服务发生变化，重新对账")
+        audio = nil; batt = nil; ctrl = nil
+        reconcileConnection(reason: "didModifyServices")
+    }
+
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard p.identifier == boundIDInternal else { return }
         log("服务：\((p.services ?? []).map { $0.uuid.uuidString }) err=\(error?.localizedDescription ?? "无")")
         for s in p.services ?? [] { p.discoverCharacteristics(nil, for: s) }
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        guard p.identifier == boundIDInternal else { return }
         log("特征 \(s.uuid.uuidString)：\((s.characteristics ?? []).map { $0.uuid.uuidString })")
-        for ch in s.characteristics ?? [] {
-            if ch.uuid == Self.audioData { audio = ch; if !isPaused { p.setNotifyValue(true, for: ch) } }
-            if ch.uuid == Self.ctrlChar { ctrl = ch; DispatchQueue.main.async { self.secure = true } }
-            if ch.uuid == Self.fwRevision { p.readValue(for: ch) }
-            if ch.uuid == Self.batteryLevel {
-                batt = ch; p.readValue(for: ch)
-                if ch.properties.contains(.notify) { p.setNotifyValue(true, for: ch) }
-            }
-        }
+        bindCharacteristics(p, s.characteristics ?? [])
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        guard let v = ch.value else { return }
-        if ch.uuid == Self.audioData { store.ingest(v) }
-        else if ch.uuid == Self.fwRevision {
+        guard error == nil, p.identifier == boundIDInternal, let v = ch.value else { return }
+        if ch.uuid == Self.audioData {
+            // P1-08：仅有效音频包（长度 > 3 字节）才刷新健康时间戳，防止空包/异常短包掩盖停流
+            guard want && !isPaused && !yielding, v.count > 3 else { return }
+            let wasUnconfirmed = (lastValidAudioAt == nil)
+            lastValidAudioAt = Date()
+            audioStallRecoveries = 0
+            if wasUnconfirmed { updateSnapshotLocked() }
+            store.ingest(v)
+        } else if ch.uuid == Self.fwRevision {
             let s = String(decoding: v, as: UTF8.self)
             DispatchQueue.main.async { self.fw = s; if !s.contains("yy") { self.secure = false } }
-        }
-        else if ch.uuid == Self.batteryLevel, let b = v.first {
+        } else if ch.uuid == Self.batteryLevel, let b = v.first {
+            batteryInternal = Int(b)
+            updateSnapshotLocked()
             DispatchQueue.main.async { self.rawBattery = Int(b); self.gauge.add(Int(b)); self.gauge.save(); self.applyGauge(); self.seen() }
-            if Int(b) != lastDiagBat { lastDiagBat = Int(b); onDiag?(["ev": "bat", "bat": Int(b)]) }       // 固件每 15 秒算一次，变了才记
+            if Int(b) != lastDiagBat { lastDiagBat = Int(b); onDiag?(["ev": "bat", "bat": Int(b)]) }
         }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
+        guard p.identifier == boundIDInternal else { return }
         log("订阅 \(ch.uuid.uuidString) = \(ch.isNotifying) err=\(error?.localizedDescription ?? "无")")
         if ch.uuid == Self.audioData {
             if let e = error as? CBATTError, e.code == .insufficientEncryption || e.code == .insufficientAuthentication {
                 refused += 1
                 if refused >= 2 { giveUp(p) } else {
-                    DispatchQueue.main.async { self.problem = String(localized: "\(p.name ?? String(localized: "这个吊坠")) 没配上对：可能是没点「配对」，或者它已经绑定了别的手机（要先在那台手机的余音里解除绑定）。") }
+                    DispatchQueue.main.async { self.problem = String(localized: "\(p.name ?? String(localized: "这个吊坠")) 没配上对：可能是没点「配对」，或者它已经绑定了别的手机（要先在那台手机的 Molo 里解除绑定）。") }
                 }
             } else if error == nil, ch.isNotifying {
                 refused = 0; prevID = nil
+                expectedAudioSince = Date()
                 DispatchQueue.main.async { self.problem = nil }
             }
         }
     }
 
-    /// 吊坠连着拒绝了这台手机两次（它认的是别的手机，或者一直没点「配对」）：不再连它。
-    /// 以前会一直「连上了 / 断开了」每 5 秒循环。换回原来绑定的那个；没有就回到「附近的吊坠」让用户挑
     private func giveUp(_ p: CBPeripheral) {
         let n = p.name ?? String(localized: "这个吊坠"), back = prevID
         refused = 0; prevID = nil; dropped = p.identifier
         peripheral = nil; audio = nil; batt = nil; ctrl = nil
+        expectedAudioSince = nil; lastValidAudioAt = nil
         store.endStream()
-        bindLocal(back)
+        bindLocalLocked(back)
         central.cancelPeripheralConnection(p)
         DispatchQueue.main.async {
             self.fw = nil; self.secure = nil
             self.problem = back != nil
-                ? String(localized: "\(n) 不认这台手机：它绑定的是别的手机（要先在那台手机的余音里解除绑定）。已换回你原来的吊坠。")
-                : String(localized: "\(n) 不认这台手机：它绑定的是别的手机（要先在那台手机的余音里解除绑定），或者你没点「配对」。已停止连它。")
+                ? String(localized: "\(n) 不认这台手机：它绑定的是别的手机（要先在那台手机的 Molo 里解除绑定）。已换回你原来的吊坠。")
+                : String(localized: "\(n) 不认这台手机：它绑定的是别的手机（要先在那台手机的 Molo 里解除绑定），或者你没点「配对」。已停止连它。")
         }
         note(String(localized: "\(n) 不认这台手机，不再连它"), bad: true)
-        search()
+        reconcileConnection(reason: "giveUp")
     }
 
     func peripheral(_ p: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard error == nil, p.identifier == boundIDInternal else { return }
+        rssiInternal = RSSI.intValue
+        lastSeenInternal = Date()
         DispatchQueue.main.async {
-            if self.rssi != RSSI.intValue { self.rssi = RSSI.intValue }          // 没变就不发通知，免得界面跟着重画
+            if self.rssi != RSSI.intValue { self.rssi = RSSI.intValue }
             if Date().timeIntervalSince(self.lastDiagRssi) > 60 { self.lastDiagRssi = Date(); self.onDiag?(["ev": "rssi", "rssi": RSSI.intValue]) }
-            if Date().timeIntervalSince(self.lastSeen ?? .distantPast) > 30 { self.seen() }      // App 被系统收走时也知道大概几点还连着
+            if Date().timeIntervalSince(self.lastSeen ?? .distantPast) > 30 { self.seen() }
         }
     }
 }

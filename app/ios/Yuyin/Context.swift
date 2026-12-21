@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import CoreLocation
 import CoreMotion
 import CryptoKit
@@ -15,6 +16,8 @@ final class SampleQueue {
     private let q: DispatchQueue
     private var rows: [String] = []
     private var busy = false, lastSend = Date.distantPast
+    private var maxBatch = 500
+    private var loadFailed = false
     var onCount: ((Int) -> Void)?
 
     /// path：家里的接口（/v1/track）；key：正文里那个数组叫什么（points）。
@@ -24,25 +27,60 @@ final class SampleQueue {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("queue")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent(name + ".jsonl")
-        if let s = try? String(contentsOf: file, encoding: .utf8) { rows = s.split(separator: "\n").map(String.init) }
+        reloadFromDiskLocked()
+    }
+
+    /// NEW-P1-03：区分文件不存在与暂时不可读取；加载失败期间禁止覆写旧文件，待恢复可读再合并加载
+    @discardableResult
+    private func reloadFromDiskLocked() -> Bool {
+        do {
+            let s = try String(contentsOf: file, encoding: .utf8)
+            let loaded = s.split(separator: "\n").map(String.init)
+            if rows.isEmpty { rows = loaded } else { rows = loaded + rows }
+            loadFailed = false
+            return true
+        } catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError {
+            loadFailed = false
+            return true
+        } catch {
+            loadFailed = true
+            log("⚠️ 队列 \(path) 启动读盘失败（暂不覆写旧数据）：\(error.localizedDescription)")
+            return false
+        }
     }
 
     var count: Int { q.sync { rows.count } }
 
-    /// 存进文件才返回（心率的进度要等存好了才往前挪）。攒够一批或隔了一分钟就传。
-    func add(_ lines: [String]) {
-        guard !lines.isEmpty else { return }
+    /// 存进文件才返回 true（心率/运动书签只有写盘成功才允许前移，P1-15）。
+    @discardableResult
+    func add(_ lines: [String]) -> Bool {
+        guard !lines.isEmpty else { return true }
+        var persisted = false
         q.sync {
-            rows.append(contentsOf: lines)
+            if loadFailed && !reloadFromDiskLocked() { return }
             let data = Data((lines.joined(separator: "\n") + "\n").utf8)
-            if let h = try? FileHandle(forWritingTo: file) { _ = try? h.seekToEnd(); try? h.write(contentsOf: data); try? h.close() }
-            else { try? data.write(to: file, options: .atomic) }
+            do {
+                if FileManager.default.fileExists(atPath: file.path) {
+                    let h = try FileHandle(forWritingTo: file)
+                    defer { try? h.close() }
+                    try h.seekToEnd()
+                    try h.write(contentsOf: data)
+                } else {
+                    try data.write(to: file, options: .atomic)
+                }
+                rows.append(contentsOf: lines)
+                persisted = true
+            } catch {
+                log("⚠️ 队列 \(self.path) 写盘失败（书签未前移）：\(error.localizedDescription)")
+            }
         }
+        guard persisted else { return false }
         publish()
         q.async {                                              // 攒够 40 条（离上次至少 15 秒，传不通时不会连着撞）或隔了一分钟
             let gap = Date().timeIntervalSince(self.lastSend)
             if (self.rows.count >= 40 && gap > 15) || gap > 60 { self.send() }
         }
+        return true
     }
 
     func flush() { q.async { self.send() } }
@@ -50,25 +88,164 @@ final class SampleQueue {
     private func publish() { let n = count; DispatchQueue.main.async { self.onCount?(n) } }
 
     private func send() {
-        guard !busy, !rows.isEmpty, let base = uploadBase.value, !Config.token.isEmpty else { return }
-        let n = min(rows.count, 500)
-        var r = URLRequest(url: base.appendingPathComponent(path))
+        if loadFailed && !reloadFromDiskLocked() { return }
+        guard !busy, !rows.isEmpty, let route = uploadRoute.value, route.gen == uploadNetworkGen.value, !Config.token.isEmpty else { return }
+        let n = min(rows.count, maxBatch)
+        var r = URLRequest(url: route.base.appendingPathComponent(path))
         r.httpMethod = "POST"; r.timeoutInterval = 20
+        r.allowsExpensiveNetworkAccess = route.allowsExpensive
         r.setValue("Bearer \(Config.token)", forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = Data("{\"device\":\"\(Config.deviceID)\",\"\(key)\":[\(rows[0..<n].joined(separator: ","))]}".utf8)
+        guard route.gen == uploadNetworkGen.value else { return }
         busy = true; lastSend = Date()
+        let myNetGen = route.gen
         URLSession.shared.dataTask(with: r) { _, resp, _ in
             self.q.async {
                 self.busy = false
+                guard myNetGen == uploadNetworkGen.value else { self.send(); return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                guard code == 200 || code == 400 else { return }          // 400：这一批家里读不懂，留着也没用，丢掉免得堵住后面的
-                if code == 400 { log("\(self.path) 这一批 \(n) 条家里说格式不对，丢了") }
+                if code == 400 && n > 1 {
+                    // P1-8：二分拆批定位损坏记录，绝不因单条坏数据整批丢弃 500 条轨迹
+                    self.maxBatch = max(1, n / 2)
+                    log("⚠️ \(self.path) 收到 400，拆批缩小至 \(self.maxBatch) 条定位异常记录")
+                    self.send()
+                    return
+                }
+                guard code == 200 || code == 400 else { return }
+                if code == 400 { log("⚠️ \(self.path) 隔离丢弃 1 条格式错误记录") }
+                else if self.maxBatch < 500 { self.maxBatch = min(500, self.maxBatch * 2) }
                 self.rows.removeFirst(min(n, self.rows.count))
-                try? Data((self.rows.isEmpty ? "" : self.rows.joined(separator: "\n") + "\n").utf8).write(to: self.file, options: .atomic)
+                do {
+                    try Data((self.rows.isEmpty ? "" : self.rows.joined(separator: "\n") + "\n").utf8).write(to: self.file, options: .atomic)
+                } catch {
+                    log("⚠️ 持久化队列 \(self.path) 写盘失败：\(error.localizedDescription)")
+                }
                 let left = self.rows.count
                 DispatchQueue.main.async { self.onCount?(left) }
                 if left > 0 { self.send() }
+            }
+        }.resume()
+    }
+}
+
+/// 离线重点标记持久化队列：出门无网时点击「标记这一刻」先落盘，回到家自动按原时间戳补传 /v1/marks。
+final class MarkQueue {
+    private let q = DispatchQueue(label: "yuyin.queue.marks")
+    private let file: URL
+    private let quarantineFile: URL
+    private var timestamps: [Int] = []
+    private var busy = false
+    private var loadFailed = false
+
+    init() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("queue")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        file = dir.appendingPathComponent("marks.jsonl")
+        quarantineFile = dir.appendingPathComponent("marks_quarantine.jsonl")
+        reloadFromDiskLocked()
+    }
+
+    @discardableResult
+    private func reloadFromDiskLocked() -> Bool {
+        do {
+            let s = try String(contentsOf: file, encoding: .utf8)
+            let loaded = s.split(separator: "\n").compactMap { Int($0) }
+            if timestamps.isEmpty { timestamps = loaded } else { timestamps = loaded + timestamps }
+            loadFailed = false
+            return true
+        } catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError {
+            loadFailed = false
+            return true
+        } catch {
+            loadFailed = true
+            log("⚠️ 重点标记队列启动读盘失败（暂不覆写旧数据）：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    @discardableResult
+    func add(_ t: Int) -> Bool {
+        var ok = false
+        q.sync {
+            if loadFailed && !reloadFromDiskLocked() { return }
+            var next = self.timestamps
+            next.append(t)
+            let text = next.map(String.init).joined(separator: "\n") + "\n"
+            do {
+                try Data(text.utf8).write(to: self.file, options: .atomic)
+                self.timestamps = next
+                ok = true
+            } catch {
+                log("⚠️ 离线重点标记写盘失败：\(error.localizedDescription)")
+            }
+        }
+        if ok { q.async { self.sendNext() } }
+        return ok
+    }
+
+    func flush() { q.async { self.sendNext() } }
+
+    private func saveLocked() {
+        let text = timestamps.isEmpty ? "" : timestamps.map(String.init).joined(separator: "\n") + "\n"
+        do {
+            try Data(text.utf8).write(to: file, options: .atomic)
+        } catch {
+            log("⚠️ 保存重点标记队列失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func quarantineMarkLocked(_ t: Int) -> Bool {
+        let line = Data("\(t)\n".utf8)
+        do {
+            if FileManager.default.fileExists(atPath: quarantineFile.path) {
+                let h = try FileHandle(forWritingTo: quarantineFile)
+                defer { try? h.close() }
+                try h.seekToEnd()
+                try h.write(contentsOf: line)
+            } else {
+                try line.write(to: quarantineFile, options: .atomic)
+            }
+            return true
+        } catch {
+            log("⚠️ 隔离 400 重点标记写盘失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func sendNext() {
+        if loadFailed && !reloadFromDiskLocked() { return }
+        guard !busy, let t = timestamps.first, let route = uploadRoute.value, route.gen == uploadNetworkGen.value, !Config.token.isEmpty else { return }
+        var r = URLRequest(url: route.base.appendingPathComponent("v1/marks"))
+        r.httpMethod = "POST"; r.timeoutInterval = 10
+        r.allowsExpensiveNetworkAccess = route.allowsExpensive
+        r.setValue("Bearer \(Config.token)", forHTTPHeaderField: "Authorization")
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try? JSONSerialization.data(withJSONObject: ["device": Config.deviceID, "t": t])
+        guard route.gen == uploadNetworkGen.value else { return }
+        busy = true
+        let myNetGen = route.gen
+        URLSession.shared.dataTask(with: r) { data, resp, err in
+            self.q.async {
+                self.busy = false
+                guard myNetGen == uploadNetworkGen.value else { self.sendNext(); return }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let ackOK = err == nil && code == 200 && (json?["ok"] as? Bool) == true
+                if !ackOK {
+                    if code == 400 {
+                        // P1-15：隔离写入 quarantine 文件成功后再移出主队列，绝不静默丢弃
+                        guard self.quarantineMarkLocked(t) else { return }
+                        log("⚠️ 重点标记 \(t) 收到 400，已隔离保留至 marks_quarantine.jsonl")
+                    } else {
+                        return
+                    }
+                }
+                if !self.timestamps.isEmpty && self.timestamps[0] == t {
+                    self.timestamps.removeFirst()
+                    self.saveLocked()
+                }
+                if !self.timestamps.isEmpty { self.sendNext() }
             }
         }.resume()
     }
@@ -102,6 +279,7 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     private let healthQ = SampleQueue(name: "health", path: "v1/health", key: "samples")
     private let phoneQ = SampleQueue(name: "phone", path: "v1/phone", key: "events")
     private let calQ = SampleQueue(name: "cal", path: "v1/calendar", key: "snaps")
+    private let markQ = MarkQueue()
     private let events = EKEventStore()
     private let path = NWPathMonitor()
     private var onWifi = false, calAt = Date.distantPast
@@ -119,6 +297,11 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     private var off: Bool { UserDefaults.standard.bool(forKey: "locOff") }
     /// 位置权限被用户拒了（设备页「权限被关」用）
     var locationDenied: Bool { let s = lm.authorizationStatus; return s == .denied || s == .restricted }
+    private let locationStateBox = Atomic<String>("disabled")
+    /// 供 /v1/molo/client_status 线程安全读取的精确位置状态枚举
+    var locationState: String { locationStateBox.value }
+    var trackPendingCount: Int { trackQ.count }
+    @discardableResult func addMark(_ t: Int) -> Bool { markQ.add(t) }
     private var saver: Bool { UserDefaults.standard.object(forKey: "trackSaver") as? Bool ?? true }
 
     override init() {
@@ -147,8 +330,8 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         pull()
     }
 
-    /// 把手机里攒着的轨迹和心率现在就传。
-    func flush() { for q in [trackQ, hrQ, motionQ, healthQ, phoneQ, calQ] { q.flush() } }
+    /// 把手机里攒着的轨迹、心率和离线重点标记现在就传。
+    func flush() { for q in [trackQ, hrQ, motionQ, healthQ, phoneQ, calQ] { q.flush() }; markQ.flush() }
     private func countExtra() { let n = healthQ.count + phoneQ.count + calQ.count; DispatchQueue.main.async { self.extraPending = n } }
 
     /// 数据来源页的开关：UserDefaults 里 <key>Off = true 就是关了（loc / motion / hr / hrv / wifi / conn / cal / sleep / work / noise / temp / sun / spo2）。
@@ -168,6 +351,16 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     /// 权限或设置变了之后调：该记就开始记，关了就全停。
     func refreshLocation() {
         let s = lm.authorizationStatus
+        let stateStr: String = {
+            if off { return "disabled" }
+            switch s {
+            case .authorizedAlways: return "always"
+            case .authorizedWhenInUse: return "whenInUse"
+            case .denied, .restricted: return "denied"
+            default: return "disabled"
+            }
+        }()
+        locationStateBox.value = stateStr
         let ok = (s == .authorizedAlways || s == .authorizedWhenInUse) && !off
         DispatchQueue.main.async { self.locationOn = ok }
         guard ok else {
@@ -318,15 +511,19 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
                 if let d = try? JSONEncoder().encode(s.sourceRevision.source.name), let j = String(data: d, encoding: .utf8) { o += ",\"src\":" + j }
                 return o + "}"
             }
+            var pageSaved = false
             if err == nil, let next {
-                self.hrQ.add(lines)                                   // 先存进手机里的队列，再挪书签
-                if let d = try? NSKeyedArchiver.archivedData(withRootObject: next, requiringSecureCoding: true) { UserDefaults.standard.set(d, forKey: key) }
+                if self.hrQ.add(lines), let d = try? NSKeyedArchiver.archivedData(withRootObject: next, requiringSecureCoding: true) {
+                    UserDefaults.standard.set(d, forKey: key)
+                    pageSaved = true
+                }
             }
             let newest = kind == "hr" ? list.max { $0.startDate < $1.startDate } : nil
             DispatchQueue.main.async {
                 self.fetching.remove(kind)
                 if let s = newest, s.startDate > (self.heartAt ?? .distantPast) { self.heartAt = s.startDate; self.heart = Int(s.quantity.doubleValue(for: unit).rounded()) }
-                if err == nil, list.count == 1000 { self.fetch(kind, id, unit) }      // 还有：接着取下一批
+                // NEW-P1-04：只有本页写盘与书签保存成功才拉取下一页，防写盘失败无限循环
+                if err == nil, pageSaved, list.count == 1000 { self.fetch(kind, id, unit) }
             }
         }
         health.execute(q)
@@ -342,15 +539,19 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         let pred = HKQuery.predicateForSamples(withStart: Date().addingTimeInterval(-days * 86400), end: nil)
         let q = HKAnchoredObjectQuery(type: type, predicate: pred, anchor: anchor, limit: 1000) { _, samples, _, next, err in
             let list = samples ?? []
+            var pageSaved = false
             if err == nil, let next {
-                self.healthQ.add(list.compactMap(line))                // 先存进手机里的队列，再挪书签
-                if let d = try? NSKeyedArchiver.archivedData(withRootObject: next, requiringSecureCoding: true) { UserDefaults.standard.set(d, forKey: key) }
+                if self.healthQ.add(list.compactMap(line)), let d = try? NSKeyedArchiver.archivedData(withRootObject: next, requiringSecureCoding: true) {
+                    UserDefaults.standard.set(d, forKey: key)
+                    pageSaved = true
+                }
             }
             let newest = list.map(\.endDate).max()
             DispatchQueue.main.async {
                 self.fetching.remove(kind)
                 if let t = newest, t > (self.latest[kind] ?? .distantPast) { self.latest[kind] = t; UserDefaults.standard.set(t.timeIntervalSince1970, forKey: "latest." + kind) }
-                if err == nil, list.count == 1000 { self.fetchSamples(kind, type, days: days, line: line) }
+                // NEW-P1-04：只有本页写盘与书签保存成功才拉取下一页，防写盘失败无限循环
+                if err == nil, pageSaved, list.count == 1000 { self.fetchSamples(kind, type, days: days, line: line) }
             }
         }
         health.execute(q)
@@ -513,9 +714,10 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
             }
             if err == nil, !lines.isEmpty { UserDefaults.standard.set(nowT, forKey: "motionBeat") }
             if err == nil {
-                self.motionQ.add(lines)                                   // 先存进手机里的队列，再挪书签
-                UserDefaults.standard.set(newest, forKey: "motionLastT")
-                if lastT == 0 { log("移动方式：第一次补了 \(lines.count) 条（最近 7 天）") }
+                if self.motionQ.add(lines) {                                   // 先存进手机里的队列，再挪书签
+                    UserDefaults.standard.set(newest, forKey: "motionLastT")
+                    if lastT == 0 { log("移动方式：第一次补了 \(lines.count) 条（最近 7 天）") }
+                }
             } else if let err { log("移动方式取不到：\(err.localizedDescription)") }
             DispatchQueue.main.async {
                 self.motionBusy = false

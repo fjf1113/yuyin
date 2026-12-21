@@ -230,7 +230,7 @@ struct PushView: View {
             if denied {
                 Section {
                     Button { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } } label: {
-                        Label("iPhone 设置里关了余音的通知，点这里去打开", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Label("iPhone 设置里关了 Molo 的通知，点这里去打开", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
                 }
             }
@@ -241,7 +241,7 @@ struct PushView: View {
                 Toggle(isOn: $watchNight) { TwoLine(title: "睡前提醒戴手表", sub: "22 点后手表没心率时提醒一次") }
             } header: { Text("推什么") } footer: { Text("只推要紧的，其余进 App 里的总结和设备页。") }
             Section {
-                Toggle(isOn: $quiet) { TwoLine(title: "夜里静音", sub: "23:00 – 7:00 不推，早上一起看") }
+                Toggle(isOn: $quiet) { TwoLine(title: "夜里静音", sub: "23:00 – 7:30 不推，早上一起看") }
                 Toggle(isOn: $cap) { TwoLine(title: "每天最多 3 条", sub: "超过的放进总结里") }
             }
             Section {
@@ -491,6 +491,7 @@ struct AddEndpointSheet: View {
     @State private var name = ""
     @State private var url = ""
     @State private var key = ""
+    @State private var saveError: String?
     var body: some View {
         NavigationStack {
             Form {
@@ -499,9 +500,17 @@ struct AddEndpointSheet: View {
                     TextField("https://… 或 http://192.168.…", text: $url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     SecureField("钥匙（留空 = 用现在的）", text: $key)
                 } footer: { Text("一般不用手填：点配对链接，地址和钥匙会一次填好。") }
+                if let saveError {
+                    Section { Text(saveError).foregroundStyle(.red).font(.footnote) }
+                }
                 Section {
                     Button("保存并测试") {
-                        if !key.trimmingCharacters(in: .whitespaces).isEmpty { link.setToken(key) }
+                        let trimmedKey = key.trimmingCharacters(in: .whitespaces)
+                        if !trimmedKey.isEmpty, !link.setToken(trimmedKey) {
+                            saveError = String(localized: "保存钥匙失败，请解锁手机后重试")
+                            return
+                        }
+                        saveError = nil
                         link.add(name: name.trimmingCharacters(in: .whitespaces), url: url)
                         dismiss()
                     }.disabled(URL(string: url.trimmingCharacters(in: .whitespaces))?.host == nil)

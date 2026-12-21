@@ -55,7 +55,10 @@
     if (init.method !== 'GET') init.headers['X-Yuyin'] = '1';
     if (opt.body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opt.body); }
     const r = await fetch(path, init);
-    if (r.status === 401 && !opt.login) { state.authed = false; render(); throw new Error('要重新登录'); }
+    if (r.status === 401 && !opt.login) {
+      if (opt.deferAuth) { const err = new Error('要重新登录'); err.status = 401; throw err; }
+      state.authed = false; render(); throw new Error('要重新登录');
+    }
     let o = {};
     try { o = await r.json(); } catch (_) { /* 不是 JSON */ }
     if (!r.ok) throw new Error(r.status === 429 ? '试错太多次，10 分钟后再试' : o.error || `出错了（${r.status}）`);
@@ -93,8 +96,10 @@
   }
   const show = (...nodes) => root.replaceChildren(...nodes.flat());
 
-  let refreshTimer = null;
+  let refreshTimer = null, overviewGen = 0, overviewActiveGen = 0;
   async function render() {
+    overviewGen += 1;
+    overviewActiveGen = 0;
     clearInterval(refreshTimer); refreshTimer = null;
     document.body.classList.remove('sheet-open');
     if (route().view !== 'day') dropCalendar();
@@ -120,7 +125,7 @@
     } }, h('h1', {}, '余音'), h('p', { class: 'sub' }, '标注台'), input, btn, err));
     input.focus();
   }
-  async function logout() { try { await api('/admin/logout', { method: 'POST' }); } catch (_) { /* 反正要回登录页 */ } state.authed = false; render(); }
+  async function logout() { overviewGen += 1; overviewActiveGen = 0; clearInterval(refreshTimer); refreshTimer = null; state.authed = false; try { await api('/admin/logout', { method: 'POST' }); } catch (_) { /* 反正要回登录页 */ } render(); }
 
   // =====================================================================
   // 标注：一天 24 小时。日历网格、拖选、拖动、改时长、手机长按都交给 FullCalendar（timeGridDay）；
@@ -767,12 +772,199 @@
   }
 
   // =====================================================================
-  // 总览
+  // 总览（含 Molo 四段式实时同步与转写看板）
   // =====================================================================
-  async function overviewView() {
-    show(shell('overview', null, h('main', { class: 'page' }, h('p', { class: 'boot' }, '正在读…'))));
+  function buildMoloCard(o, onRefresh) {
+    const t = o.days[o.today] || {}, st = o.status || {}, ps = st.phone_sync || null;
+    const fmtMdHm = ms => {
+      if (ms == null) return '';
+      const d = new Date(ms);
+      const p2 = n => String(n).padStart(2, '0');
+      return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    };
+    const ago = st.last_received_ms ? o.now_ms - st.last_received_ms : null;
+    const hbAge = st.worker_heartbeat_ms ? Math.max(0, Math.round((o.now_ms - st.worker_heartbeat_ms) / 1000)) : null;
+    const pendChunks = st.pending_chunks || 0, pendMs = st.pending_ms || 0;
+    const failedChunks = st.failed_chunks || 0, retryChunks = st.retrying_chunks || 0, drafts = st.drafts || 0;
+    const rebuilding = Boolean(st.rebuild_running);
+    const recToday = t.recorded_ms || 0, pendToday = t.pending_ms || 0, pendTodayChunks = t.pending_chunks || 0;
+    const doneToday = Math.max(0, recToday - pendToday);
+    const todayPct = recToday > 0 ? Math.min(100, Math.max(0, Math.round(doneToday / recToday * 100))) : 0;
+
+    const psFresh = ps && ps.freshness === 'fresh';
+    const psStale = ps && ps.freshness === 'stale';
+    const psUploadLive = ps && (ps.upload_freshness === 'fresh' || ps.freshness === 'fresh');
+    const psPend = psUploadLive ? (ps.pending_chunks || 0) : null;
+    const psPendMs = psUploadLive ? (ps.pending_ms || 0) : null;
+    const psInitializing = psFresh && ps.recording_state === 'initializing';
+    const psHasErr = psFresh && (Boolean(ps.storage_error) || (ps.failed_chunks || 0) > 0 || ps.recording_state === 'storage_error');
+
+    let badgeTxt = '手机与 Mac 已全部同步定稿', badgeCls = 'good';
+    if (!st.asr_ok || failedChunks > 0 || st.worker_last_error || psHasErr) {
+      badgeTxt = failedChunks > 0 ? `Mac 异常 · 失败 ${failedChunks} 包` : !st.asr_ok ? '转写服务离线' : psHasErr ? '手机端存储/上传异常' : '后台重试中';
+      badgeCls = 'bad';
+    } else if (rebuilding) {
+      badgeTxt = '重转任务运行中'; badgeCls = 'warn';
+    } else if (psInitializing) {
+      badgeTxt = '手机端正在初始化本地队列'; badgeCls = 'warn';
+    } else if (psPend != null && psPend > 0) {
+      badgeTxt = `手机补传中 · 剩 ${psPend} 包（${dur(psPendMs)}）`; badgeCls = 'warn';
+    } else if (pendChunks > 0) {
+      badgeTxt = `Mac 排队转写中 · 全局剩 ${dur(pendMs)}`; badgeCls = 'warn';
+    } else if (drafts > 0) {
+      badgeTxt = `待二次定稿 · ${drafts} 句`; badgeCls = 'warn';
+    } else if (hbAge != null && hbAge > 30) {
+      badgeTxt = `Worker 心跳滞后（${hbAge}s）`; badgeCls = 'warn';
+    } else if (!psFresh) {
+      badgeTxt = psStale ? 'Mac 队列已清空 · 手机状态滞后' : 'Mac 队列已清空 · 手机状态未知'; badgeCls = 'warn';
+    }
+
+    const hasErr = Boolean(st.worker_last_error);
+    const etaTxt = !st.asr_ok
+      ? '转写服务离线，恢复后自动继续'
+      : failedChunks > 0
+        ? `存在 ${failedChunks} 个失败包，需检查日志`
+        : hasErr
+          ? '后台存在异常，重试恢复中'
+          : retryChunks > 0
+            ? `有 ${retryChunks} 个包退避重试中，暂不估算耗时`
+            : rebuilding
+              ? '正在执行历史重转，排队暂挂'
+              : st.eta_min_low != null && st.eta_min_high != null
+                ? `预计还需 ${st.eta_min_low === st.eta_min_high ? st.eta_min_low : `${st.eta_min_low}–${st.eta_min_high}`} 分钟${st.realtime_x ? `（近期 ${st.realtime_x}× 实时）` : ''}`
+                : pendChunks > 0 ? '正在估算剩余耗时…' : '当前队列已清空';
+
+    const syncAudioMs = (psFresh && ps.uploading_start_ms) || st.last_received_audio_start_ms || st.last_audio_ms;
+    const s1State = psFresh && ps.recording_state === 'recording'
+      ? `录音中${ps.pendant_battery != null ? ` · ${ps.pendant_battery}%` : ''}`
+      : psFresh && ps.recording_state === 'paused' ? '已暂停'
+        : ago != null && ago < 90000 ? '正在收包' : '空闲/离线';
+    const s1Cls = (psFresh && ps.recording_state === 'recording') || (ago != null && ago < 90000) ? 'good' : (psFresh && ps.recording_state === 'disconnected' ? 'bad' : '');
+    const s1 = h('div', { class: 'molo-step' },
+      h('div', { class: 'st-top' }, h('span', {}, '① 吊坠与音频接收'), h('span', { class: s1Cls }, s1State)),
+      h('div', { class: 'st-val' }, syncAudioMs ? `同步至 ${fmtMdHm(syncAudioMs)}` : '尚未收到音频'),
+      h('div', { class: 'st-sub' }, ago == null ? '等待首次收包' : `今日已收 ${recToday ? hours(recToday) : '0'} · 最近收包 ${dur(ago)}前（${clock(st.last_received_ms, true)}）`));
+
+    let s2Right = '状态未知', s2Cls = 'warn', s2Val = '手机未上报或已离线', s2Sub = '安装新版 Molo App 并连上家里 Wi-Fi 后将实时显示手机待传量。';
+    if (ps) {
+      const pAge = ps.progress_age_sec != null ? ps.progress_age_sec : ps.age_sec;
+      const ageTxt = pAge < 60 ? `${pAge} 秒前更新` : `${Math.round(pAge / 60)} 分钟前更新`;
+      if (ps.freshness === 'offline' && !psUploadLive) {
+        s2Right = '手机离线/滞后'; s2Cls = 'warn';
+        s2Val = `上次已知剩 ${ps.pending_chunks} 包（${dur(ps.pending_ms)}）`;
+        s2Sub = `${ageTxt} · 手机离家或未连接，当前积压未知（不视作已清空）。`;
+      } else if (psInitializing) {
+        s2Right = '初始化中'; s2Cls = 'warn';
+        s2Val = '手机正在扫描本地缓存队列';
+        s2Sub = `${ageTxt} · 扫描完成前暂不判定手机已清空。`;
+      } else if (psHasErr) {
+        s2Right = '手机异常'; s2Cls = 'bad';
+        s2Val = ps.storage_error ? `写盘异常：${ps.storage_error}` : (ps.failed_chunks > 0 ? `隔离异常包 ${ps.failed_chunks} 个` : '手机存储状态异常');
+        s2Sub = `${ageTxt} · 待传 ${ps.pending_chunks} 包（${dur(ps.pending_ms)}）`;
+      } else if (psUploadLive && ps.pending_chunks > 0) {
+        s2Right = ps.upload_freshness === 'fresh' ? '正在补传' : '状态略滞后'; s2Cls = 'warn';
+        s2Val = `手机剩 ${ps.pending_chunks} 包（${dur(ps.pending_ms)}）`;
+        s2Sub = `${ageTxt}${ps.oldest_pending_start_ms ? ` · 最早待传 ${fmtMdHm(ps.oldest_pending_start_ms)}` : ''} · 确认落盘后才删`;
+      } else if (!psFresh) {
+        s2Right = '手机状态滞后'; s2Cls = 'warn';
+        s2Val = `上次完整状态剩 ${ps.pending_chunks} 包（${dur(ps.pending_ms)}）`;
+        s2Sub = `完整心跳已超 2 分钟未更新，暂不判定手机已清空。`;
+      } else {
+        s2Right = '手机已清空'; s2Cls = 'good';
+        s2Val = '待传 0 包 · 已全部传到 Mac';
+        s2Sub = `${ageTxt}${ps.last_acked_end_ms ? ` · 已确认至 ${fmtMdHm(ps.last_acked_end_ms)}` : ''} · 定位待传 ${ps.track_pending || 0}`;
+      }
+    }
+    const s2 = h('div', { class: 'molo-step' },
+      h('div', { class: 'st-top' }, h('span', {}, '② 手机上传到 Mac'), h('span', { class: s2Cls }, s2Right)),
+      h('div', { class: 'st-val' }, s2Val),
+      h('div', { class: 'st-sub' }, s2Sub));
+
+    let s3Right = '100%', s3PctWidth = 100, s3Val = `今日已转 ${t.sentences || 0} 句`, barCls = '';
+    if (failedChunks > 0 || !st.asr_ok || hasErr) {
+      s3Right = failedChunks > 0 || !st.asr_ok ? '异常' : '重试中';
+      barCls = 'bad'; s3PctWidth = Math.min(92, Math.max(8, todayPct));
+      s3Val = failedChunks > 0 ? `失败 ${failedChunks} 包待处理` : !st.asr_ok ? '转写服务离线' : '后台异常重试中';
+    } else if (rebuilding) {
+      s3Right = '重转中'; barCls = 'busy'; s3PctWidth = Math.min(92, Math.max(15, todayPct));
+      s3Val = '历史重转执行中';
+    } else if (pendChunks > 0) {
+      s3Right = recToday > 0 ? `今日 ${todayPct}%` : '补传中';
+      barCls = 'busy'; s3PctWidth = recToday > 0 ? Math.min(96, Math.max(4, todayPct)) : 15;
+      s3Val = pendTodayChunks < pendChunks
+        ? `全局剩 ${pendChunks} 包（含历史 ${pendChunks - pendTodayChunks} 包）`
+        : `剩余 ${pendChunks} 包（${dur(pendMs)}）`;
+    } else if (recToday === 0) {
+      s3Right = '空闲'; s3PctWidth = 0; s3Val = '今日暂无待转音频';
+    }
+
+    const s3 = h('div', { class: 'molo-step' },
+      h('div', { class: 'st-top' }, h('span', {}, '③ Mac 后台转写'), h('span', { class: badgeCls }, s3Right)),
+      h('div', { class: 'molo-bar' }, h('i', { class: barCls, style: `width:${s3PctWidth}%` })),
+      h('div', { class: 'st-val' }, s3Val),
+      h('div', { class: 'st-sub' }, `${etaTxt} · 处理中 ${st.processing_chunks || 0} / 缓冲 ${st.buffered_chunks || 0} / 初稿 ${drafts}${retryChunks ? ` / 重试 ${retryChunks}` : ''}${failedChunks ? ` / 失败 ${failedChunks}` : ''}`));
+
+    const todayFailed = t.failed_chunks || 0;
+    const phoneBlocksToday = !psFresh || psInitializing || (psPend != null && psPend > 0) || psHasErr;
+    const s4Ready = Boolean(t.review_ready) && !rebuilding && failedChunks === 0 && st.asr_ok && !hasErr && !phoneBlocksToday;
+    const s4Badge = !st.asr_ok ? '转写服务离线' : rebuilding ? '等待重转完成' : todayFailed > 0 ? '今日异常阻断' : failedChunks > 0 ? '历史异常待查' : hasErr ? '后台重试中' : psHasErr ? '手机异常待查' : psInitializing ? '等手机初始化' : (psPend != null && psPend > 0) ? '等手机传完' : !psFresh ? '待确认手机状态' : s4Ready ? '数据已就绪' : '等待转写定稿';
+    const s4Cls = (!st.asr_ok || failedChunks > 0 || hasErr || psHasErr) ? 'bad' : s4Ready ? 'good' : 'warn';
+    const s4Val = !st.asr_ok ? '等待转写服务恢复' : rebuilding ? '历史重转中，暂不复盘' : todayFailed > 0 ? `今日异常 ${todayFailed} 包` : failedChunks > 0 ? `历史队列异常 ${failedChunks} 包` : hasErr ? '后台存在异常，重试恢复中' : psHasErr ? '手机存在未解决异常包' : psInitializing ? '手机正在扫描本地缓存' : (psPend != null && psPend > 0) ? `手机尚有 ${dur(psPendMs)} 未上传` : !psFresh ? 'Mac 今日已转，手机状态未知' : s4Ready ? '手机与 Mac 均已定稿' : `今日待转 ${pendTodayChunks} 包 / 初稿 ${t.drafts || 0} 句`;
+    const s4 = h('div', { class: 'molo-step' },
+      h('div', { class: 'st-top' }, h('span', {}, '④ 复盘与提醒'), h('span', { class: s4Cls }, s4Badge)),
+      h('div', { class: 'st-val' }, s4Val),
+      h('div', { class: 'st-sub' }, '两段式复盘引擎（工作复盘 + 睡前沟通/待办）将在 Phase 1B 接入并自动通过 Bark 推送。'));
+
+    const recent3 = [shift(o.today, -2), shift(o.today, -1), o.today].map((d, idx) => {
+      const v = o.days[d] || {};
+      const lbl = idx === 2 ? '今天' : idx === 1 ? '昨天' : '前天';
+      const rec = v.recorded_ms || 0, sent = v.sentences || 0, dPend = v.pending_chunks || 0, dFail = v.failed_chunks || 0, dDraft = v.drafts || 0;
+      const dayStartMs = dparse(d).getTime(), dayEndMs = dayStartMs + 86400000;
+      const phonePendingThisDay = psUploadLive && ps.pending_chunks > 0 && (ps.oldest_pending_start_ms == null || (ps.oldest_pending_start_ms < dayEndMs && (ps.newest_pending_end_ms == null || ps.newest_pending_end_ms > dayStartMs)));
+      let tag = '无录音', cls = '';
+      if (dFail > 0) { tag = `异常 ${dFail} 包`; cls = 'bad'; }
+      else if (psHasErr) { tag = '手机异常'; cls = 'bad'; }
+      else if (psInitializing) { tag = '手机初始化'; cls = 'warn'; }
+      else if (phonePendingThisDay) { tag = '手机补传中'; cls = 'warn'; }
+      else if (dPend > 0) { tag = `转写中(${dPend})`; cls = 'warn'; }
+      else if (dDraft > 0) { tag = `待定稿(${dDraft})`; cls = 'warn'; }
+      else if (rec > 0 || sent > 0) { tag = (!psFresh || v.review_ready === false) ? 'Mac 已转' : '已定稿'; cls = (!psFresh || v.review_ready === false) ? 'warn' : 'good'; }
+      return h('a', { class: 'molo-day', href: `#/day/${d}` },
+        h('div', {}, h('b', {}, `${lbl} ${d.slice(5)}`), h('div', { class: 'd-meta' }, rec || sent ? `${rec ? hours(rec) : '0'} · ${sent} 句` : '暂无数据')),
+        h('span', { class: `d-tag ${cls}` }, tag));
+    });
+
+    return h('section', { class: 'card molo-card' },
+      h('div', { class: 'molo-head' },
+        h('h2', {}, 'Molo · 实时同步与转写进度'),
+        h('span', { class: `molo-badge ${badgeCls}` }, badgeTxt)),
+      h('div', { class: 'molo-steps' }, s1, s2, s3, s4),
+      h('div', { class: 'molo-days' }, ...recent3),
+      h('div', { class: 'molo-foot' },
+        h('span', {}, `最后刷新 ${clock(o.now_ms, true)}${hbAge != null ? ` · Worker 心跳 ${hbAge}s 前` : ''}${st.worker_last_error ? ` · 最近异常：${st.worker_last_error}` : ''}`),
+        h('button', { class: 'btn ghost', style: 'padding:4px 10px;font-size:12px', onclick: onRefresh }, '立即刷新')));
+  }
+
+  async function overviewView(silent = false) {
+    if (silent && overviewActiveGen !== 0 && overviewActiveGen === overviewGen) return;
+    const gen = ++overviewGen;
+    overviewActiveGen = gen;
+    if (!silent) show(shell('overview', null, h('main', { class: 'page' }, h('p', { class: 'boot' }, '正在读…'))));
     let o;
-    try { o = await api('/v1/overview?days=30'); } catch (e) { return state.authed && show(shell('overview', null, h('main', { class: 'page' }, h('p', { class: 'boot' }, e.message)))); }
+    try { o = await api('/v1/overview?days=30', { deferAuth: true }); }
+    catch (e) {
+      if (overviewActiveGen === gen) overviewActiveGen = 0;
+      if (e.status === 401) {
+        if (gen === overviewGen) { state.authed = false; render(); }
+        return;
+      }
+      if (!silent && gen === overviewGen && state.authed && route().view === 'overview') {
+        show(shell('overview', null, h('main', { class: 'page' }, h('p', { class: 'boot' }, e.message))));
+      }
+      return;
+    }
+    if (overviewActiveGen === gen) overviewActiveGen = 0;
+    if (gen !== overviewGen || !state.authed || route().view !== 'overview') return;
     const t = o.days[o.today] || {}, st = o.status, snd = t.sound_ms || {};
     const stat = (v, k) => h('div', { class: 'stat' }, h('div', { class: 'v' }, v), h('div', { class: 'k' }, k));
     const list = []; for (let i = 29; i >= 0; i--) list.push(shift(o.today, -i));
@@ -793,16 +985,25 @@
     });
     const kv = (k, v, cls) => h('div', {}, h('span', {}, k), h('span', { class: cls || '' }, v));
     const ago = st.last_received_ms ? o.now_ms - st.last_received_ms : null;
+    const moloCard = buildMoloCard(o, () => overviewView(true));
     show(shell('overview', null, h('main', { class: 'page' },
-      h('h1', {}, '今天'), h('p', { class: 'sub lead' }, dname(o.today) + (ago == null ? '' : ago < 90000 ? ' · 正在录' : ` · 最后一次收到声音是 ${dur(ago)}前`)),
+      h('h1', {}, '今天'), h('p', { class: 'sub lead' }, dname(o.today) + (ago == null ? '' : ago < 90000 ? ' · 最近在收包' : ` · 最后一次收到声音是 ${dur(ago)}前`)),
+      moloCard,
       h('div', { class: 'stats4' }, stat(t.recorded_ms ? hours(t.recorded_ms) : '0', '录了'), stat(`${t.sentences || 0} 句`, `其中听不清 ${t.unclear || 0}`),
         stat(`${Math.round(((snd.speech || 0) + (snd.mixed || 0)) / 60000)} 分`, '有人声'), stat(t.labeled_ms ? hours(t.labeled_ms) : '0', '已标注')),
       h('h2', {}, '最近 30 天'), h('div', { class: 'card' }, h('div', { class: 'legend' }, KINDS.map(([k, n]) => h('span', {}, h('i', { class: 'k-' + k }), n))), chart, xs),
       rows.length ? h('div', { class: 'tbl', style: 'margin-top:18px' }, h('table', {}, h('thead', {}, h('tr', {}, ['日期', '录了', '句子', '听不清', '人声', '音乐', '已标注'].map(x => h('th', {}, x)))), h('tbody', {}, rows))) : null,
       h('h2', {}, '家里这台电脑'), h('div', { class: 'card kv' },
         kv('转写服务', st.asr_ok ? '正常' : '连不上', st.asr_ok ? 'good' : 'bad'), kv('认得我的声音', st.me ? '认得' : '还没教', st.me ? '' : 'bad'),
+        kv('异步队列待转', `${st.pending_chunks || 0} 包（${dur(st.pending_ms || 0)}）`, (st.failed_chunks || 0) > 0 ? 'bad' : ''),
         kv('还没整理的初稿', `${st.drafts} 句`), kv('原始声音', `${size(st.audio_bytes)}${st.retain_days ? `（留 ${st.retain_days} 天）` : '（一直留）'}`),
         kv('数据库', size(st.db_bytes)), kv('磁盘还剩', size(st.disk_free)), kv('配对的手机', `${st.devices} 台`), kv('服务版本', `${st.version} · 已运行 ${dur(st.uptime_s * 1000)}`)))));
+    clearInterval(refreshTimer);
+    const ps = st.phone_sync || null;
+    const busy = (st.pending_chunks || 0) > 0 || (st.drafts || 0) > 0 || st.rebuild_running || (ps && (ps.freshness === 'fresh' || ps.upload_freshness === 'fresh') && (ps.pending_chunks || 0) > 0);
+    refreshTimer = setInterval(() => {
+      if (state.authed && route().view === 'overview' && !document.hidden) overviewView(true);
+    }, busy ? 5000 : 30000);
   }
 
   // ---------- 快捷键 ----------

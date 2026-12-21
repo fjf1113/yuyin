@@ -8,7 +8,7 @@ enum Hardware: String, CaseIterable, Identifiable {
     case pendant, watch
     var id: String { rawValue }
     var name: String { self == .pendant ? String(localized: "吊坠 DevKit 1") : "Apple Watch" }
-    var title: String { self == .pendant ? String(localized: "余音 DevKit 1") : String(localized: "余音 Watch") }          // 首页左上的大字
+    var title: String { self == .pendant ? String(localized: "Molo DevKit 1") : String(localized: "Molo Watch") }          // 首页左上的大字
     var icon: String { self == .pendant ? "dot.radiowaves.left.and.right" : "applewatch" }
     var records: Bool { self == .pendant }                                           // 现在能不能录音
     /// 首页显示哪个硬件（设置 → 硬件 里选，或在首页右上角切）。
@@ -153,7 +153,7 @@ enum WatchScene {
                 (s as NSString).draw(at: CGPoint(x: right ? size.width - w - x : x, y: y), withAttributes: a)
             }
             let f = DateFormatter(); f.dateFormat = "H:mm"
-            text(String(localized: "余音"), rounded(44, .semibold), blue, x: 34, y: 36)
+            text("Molo", rounded(44, .semibold), blue, x: 34, y: 36)
             text(f.string(from: Date()), rounded(44, .medium), .white, x: 34, y: 36, right: true)
 
             // 声波：一排圆头的竖条，从青到蓝

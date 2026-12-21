@@ -1,28 +1,48 @@
+import Combine
 import Foundation
 import Network
 import Security
 import SwiftUI
+import UIKit
 
 /// 钥匙放在钥匙串里。锁屏时后台也要能传，所以用「开机解锁过一次之后都能读」。
 enum Keychain {
     private static func base(_ k: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Bundle.main.bundleIdentifier ?? "yuyin", kSecAttrAccount as String: k]
     }
-    static func get(_ k: String) -> String? {
+    static func getWithStatus(_ k: String) -> (String?, OSStatus) {
         var q = base(k)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return String(data: d, encoding: .utf8)
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        guard status == errSecSuccess, let d = out as? Data else { return (nil, status) }
+        return (String(data: d, encoding: .utf8), status)
     }
-    static func set(_ k: String, _ v: String) {
-        SecItemDelete(base(k) as CFDictionary)
-        guard !v.isEmpty else { return }
-        var add = base(k)
-        add[kSecValueData as String] = Data(v.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+    static func get(_ k: String) -> String? {
+        getWithStatus(k).0
+    }
+    @discardableResult
+    static func set(_ k: String, _ v: String) -> Bool {
+        if v.isEmpty {
+            let status = SecItemDelete(base(k) as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        let data = Data(v.utf8)
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        // P1-15：优先原地 SecItemUpdate，绝不先删旧 Token 再写新 Token 导致失败丢失配对信息
+        let updateStatus = SecItemUpdate(base(k) as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecSuccess { return true }
+        if updateStatus == errSecItemNotFound {
+            var add = base(k)
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        }
+        return false
     }
 }
 
@@ -37,10 +57,23 @@ final class Atomic<T>: @unchecked Sendable {
     }
 }
 
+/// 原子上传路由快照：绑定地址、网络代次与蜂窝策略，确保构造请求与校验回调严格来自同一代次（P0-02/P0-05）
+struct UploadRoute {
+    let base: URL
+    let gen: UInt64
+    let allowsExpensive: Bool
+}
+
 /// 现在读数据用哪个地址（没有能用的就是 nil）。
 let apiBase = Atomic<URL?>(nil)
 /// 现在上传用哪个地址。和上面的区别：走流量而没开「用流量上传」时，这个是 nil。
 let uploadBase = Atomic<URL?>(nil)
+/// 是否允许蜂窝流量上传（与 uploadBase 配合，确保 URLRequest 同步限制蜂窝网络）
+let allowsExpensiveUpload = Atomic<Bool>(false)
+/// 网络切换代次（每次网络变化递增，用于丢弃跨网过期探测与在途上传响应）
+let uploadNetworkGen = Atomic<UInt64>(0)
+/// 原子打包的上传路由快照
+let uploadRoute = Atomic<UploadRoute?>(nil)
 /// 上传停着的原因，给界面显示。
 let holdReason = Atomic<String?>(nil)
 
@@ -82,6 +115,7 @@ final class ServerLink: ObservableObject {
     private var ticks = 0
     private var started = false
     private var lastProbe = Date.distantPast
+    private var probeGen: UInt64 = 0
     var onChange: (() -> Void)?               // 连上了：让上传队列再试一次
 
     private static func isLAN(_ url: String) -> Bool {
@@ -114,10 +148,25 @@ final class ServerLink: ObservableObject {
                 guard let self else { return }
                 self.online = path.status == .satisfied
                 self.expensive = path.isExpensive
-                await self.probeAll()
+                // P0-05：网络切换递增 probeGen 与 uploadNetworkGen，立刻作废所有在途旧探测，强制开启新探测
+                self.probeGen &+= 1
+                uploadNetworkGen.value &+= 1
+                self.active = nil
+                apiBase.value = nil
+                uploadBase.value = nil
+                uploadRoute.value = nil
+                for e in self.endpoints { self.probes[e.id] = .unknown }
+                await self.probeAll(force: true)
             }
         }
         monitor.start(queue: .global(qos: .utility))
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.probeAll(force: true)
+                if uploadBase.value != nil { self.onChange?() }
+            }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 45, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -141,12 +190,20 @@ final class ServerLink: ObservableObject {
         var r = URLRequest(url: u)
         r.timeoutInterval = e.kind == "lan" ? 1.5 : 5
         let t0 = Date()
-        guard let (_, resp) = try? await session.data(for: r), (resp as? HTTPURLResponse)?.statusCode == 200 else { return .down }
+        guard let (data, resp) = try? await session.data(for: r),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              http.url?.host?.lowercased() == u.host?.lowercased(),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              (obj["service"] as? String) == "yuyin" else { return .down }
         return .ok(max(1, Int(Date().timeIntervalSince(t0) * 1000)))
     }
 
-    func probeAll() async {
-        guard !testing else { return }
+    func probeAll(force: Bool = false) async {
+        if testing && !force { return }
+        probeGen &+= 1
+        let myGen = probeGen
         testing = true
         lastProbe = Date()
         let list = endpoints
@@ -157,10 +214,12 @@ final class ServerLink: ObservableObject {
             for await r in g { out.append(r) }
             return out
         }
+        // P0-05：若探测期间发生了切网或新一轮强制探测，直接丢弃旧结果，绝不重新激活失效 LAN 地址
+        guard myGen == self.probeGen else { return }
         for (id, p) in results { probes[id] = p }
         testing = false
         choose()
-        if active != nil, paired { await refreshConfig() }
+        if active != nil, paired, myGen == self.probeGen { await refreshConfig(expectedGen: myGen) }
     }
 
     /// 上传没成功时叫一声：过 2 秒重新试一遍地址。
@@ -186,7 +245,11 @@ final class ServerLink: ObservableObject {
         paired = !Config.token.isEmpty
         apiBase.value = active.flatMap { URL(string: $0.url) }
         let blockedByCellular = active != nil && expensive && !cellularOK && active?.kind != "lan"
-        uploadBase.value = blockedByCellular ? nil : apiBase.value
+        let allowExp = cellularOK || active?.kind == "lan"
+        allowsExpensiveUpload.value = allowExp
+        let nextUpload = blockedByCellular ? nil : apiBase.value
+        uploadBase.value = nextUpload
+        uploadRoute.value = nextUpload.map { UploadRoute(base: $0, gen: uploadNetworkGen.value, allowsExpensive: allowExp) }
         holdReason.value = !paired ? String(localized: "还没配对，先存在手机里") : blockedByCellular ? String(localized: "没开「用流量上传」，连上 Wi-Fi 再传") : active == nil ? String(localized: "现在连不上家里，先存在手机里") : nil
         if uploadBase.value != nil, uploadBase.value != before { onChange?() }
     }
@@ -201,8 +264,9 @@ final class ServerLink: ObservableObject {
 
     // MARK: 家里的设置、地址表
 
-    func refreshConfig() async {
-        guard let o = try? await Server.call("/v1/config") else { return }
+    func refreshConfig(expectedGen: UInt64? = nil) async {
+        let gen = expectedGen ?? probeGen
+        guard let o = try? await Server.call("/v1/config"), gen == probeGen else { return }
         engine = o["engine"] as? String ?? "accurate"
         retainDays = o["retain_days"] as? Int
         voiceEnrolled = (o["voice"] as? [String: Any])?["enrolled"] as? Bool
@@ -235,10 +299,12 @@ final class ServerLink: ObservableObject {
         Task { await self.probeAll() }
     }
 
-    func setToken(_ t: String) {
-        Config.token = t.trimmingCharacters(in: .whitespacesAndNewlines)
+    @discardableResult
+    func setToken(_ t: String) -> Bool {
+        guard Config.saveToken(t.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
         choose()
         onChange?()
+        return true
     }
 
     /// 配对链接：yuyin://pair?u=<家里的地址>&c=<一次性的配对码>。拿配对码换这台手机自己的钥匙。
@@ -253,7 +319,9 @@ final class ServerLink: ObservableObject {
         guard let (data, resp) = try? await Self.session.data(for: r) else { return String(localized: "连不上家里，稍后再点一次配对链接") }
         let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard (resp as? HTTPURLResponse)?.statusCode == 200, let token = o["token"] as? String else { return o["error"] as? String ?? String(localized: "配对没成功") }
-        Config.token = token
+        guard Config.saveToken(token) else {
+            return String(localized: "保存配对钥匙失败，请解锁手机后重试")
+        }
         paired = true
         if let list = o["endpoints"] as? [[String: Any]], !list.isEmpty { merge(list) }
         if !endpoints.contains(where: { $0.url == u }) { add(name: "", url: u) }

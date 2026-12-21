@@ -113,7 +113,9 @@ def log(*a):
 
 
 # ---------- 库 ----------
-db = sqlite3.connect(os.path.join(DATA, "yuyin.db"))
+db = sqlite3.connect(os.path.join(DATA, "yuyin.db"), timeout=15.0)
+db.execute("pragma journal_mode=WAL")
+db.execute("pragma busy_timeout=15000")
 db.executescript("""
 create table if not exists chunks(device text, start_ms integer, end_ms integer, frames integer, lost integer,
                                   bytes integer, received_ms integer, primary key(device, start_ms));
@@ -124,7 +126,8 @@ create table if not exists ctx(kind text, t_ms integer, a real, b real, c real, 
 for col in ("engine text", "flags text", "agree real", "alt text", "emotion text", "event text", "spk integer", "who text", "score real",
             "pass integer",                             # pass：1 = 边录边转的初稿，2 = 对话结束后整理过的定稿，空 = 0.7 之前的老数据
             "conf real", "alt2 text",                   # conf：这句有多可信（0–1，第二遍算的）；alt2：复核用的第二个模型听到的字
-            "lvl real", "snr real", "hf real", "lf real"):   # 这句的声音本身怎么样（featurizer 在后台算）：人声多响、比底噪高多少、高频少多少、闷响占多少；lvl=-200 表示算不了
+            "lvl real", "snr real", "hf real", "lf real",   # 这句的声音本身怎么样（featurizer 在后台算）：人声多响、比底噪高多少、高频少多少、闷响占多少；lvl=-200 表示算不了
+            "ver text"):                                # 不可复用的记录版本，防止 SQLite ID 复用绕过定稿快照校验
     try:
         db.execute(f"alter table utt add column {col}")
     except sqlite3.OperationalError:
@@ -158,11 +161,16 @@ db.commit()
 def keep_raw(kind: str, device: str, body: bytes, n: int):
     """手机发来的轨迹 / 心率原样追加到 raw/<kind>/<收到那天>.jsonl（一批一行），并记下今天收了多少字节。表坏了能从这里重建。"""
     day = datetime.date.today().isoformat()
-    db.execute("insert or replace into rx values(?,?)", (kind, int(time.time() * 1000)))      # 0.14.1：手机最后一次传这一样是什么时候
-    os.makedirs(os.path.join(DATA, "raw", kind), exist_ok=True)
-    with open(os.path.join(DATA, "raw", kind, day + ".jsonl"), "ab") as f:
-        f.write(json.dumps({"rx": int(time.time() * 1000), "device": device}).encode()[:-1] + b', "body": ' + body.strip().replace(b"\n", b" ") + b"}\n")
-    db.execute("insert into ingest values(?,?,?,?) on conflict(day, kind) do update set bytes=bytes+excluded.bytes, n=n+excluded.n", (day, kind, len(body), n))
+    try:
+        os.makedirs(os.path.join(DATA, "raw", kind), exist_ok=True)
+        with open(os.path.join(DATA, "raw", kind, day + ".jsonl"), "ab") as f:
+            f.write(json.dumps({"rx": int(time.time() * 1000), "device": device}).encode()[:-1] + b', "body": ' + body.strip().replace(b"\n", b" ") + b"}\n")
+        db.execute("insert or replace into rx values(?,?)", (kind, int(time.time() * 1000)))      # 0.14.1：手机最后一次传这一样是什么时候
+        db.execute("insert into ingest values(?,?,?,?) on conflict(day, kind) do update set bytes=bytes+excluded.bytes, n=n+excluded.n", (day, kind, len(body), n))
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
 
 
 def km_between(a, b):
@@ -230,15 +238,33 @@ class Opus:
         self.lib.opus_decode.restype = ctypes.c_int
         self.lib.opus_decode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32,
                                          ctypes.POINTER(ctypes.c_int16), ctypes.c_int, ctypes.c_int]
+        self.lib.opus_decoder_destroy.restype = None
+        self.lib.opus_decoder_destroy.argtypes = [ctypes.c_void_p]
         err = ctypes.c_int(0)
         self.dec = self.lib.opus_decoder_create(RATE, 1, ctypes.byref(err))
         self.buf = (ctypes.c_int16 * 1920)()
+
+    def __del__(self):
+        dec = getattr(self, "dec", None)
+        if dec:
+            self.dec = None
+            try:
+                self.lib.opus_decoder_destroy(dec)
+            except Exception:
+                pass
 
     def decode(self, frame: bytes) -> np.ndarray:
         """一帧进去，样本出来。空帧（丢包）让解码器猜一帧补上。"""
         n = self.lib.opus_decode(self.dec, frame or None, len(frame), self.buf, FRAME if not frame else 1920, 0)
         if n <= 0:
             return np.zeros(FRAME, dtype=np.int16)
+        return np.frombuffer(ctypes.string_at(self.buf, n * 2), dtype=np.int16).copy()
+
+    def decode_checked(self, frame: bytes):
+        """区分协议允许的空帧 PLC 与非空坏帧：非空帧解码失败返回 None。"""
+        n = self.lib.opus_decode(self.dec, frame or None, len(frame), self.buf, FRAME if not frame else 1920, 0)
+        if n <= 0:
+            return np.zeros(FRAME, dtype=np.int16) if not frame else None
         return np.frombuffer(ctypes.string_at(self.buf, n * 2), dtype=np.int16).copy()
 
 
@@ -391,7 +417,7 @@ async def drain(app, ses: Session, pas=1, sink=None):
             a, b = start + int(p["start"] * 1000), min(end, start + int(p["end"] * 1000))
             flags = list(p.get("flags") or []) + (["over_music"] if g and g["music"] >= 0.5 else [])
             row = (ses.device, a, b, text, p.get("lang"), p.get("engine"), ",".join(flags), p.get("agree"), p.get("alt"),
-                   p.get("emotion"), p.get("event"), p.get("spk"), who_of(p), p.get("score"), pas, None, None)
+                   p.get("emotion"), p.get("event"), p.get("spk"), who_of(p), p.get("score"), pas, None, None, new_utt_ver())
             if sink is None:
                 db.execute(INSERT_UTT, row)
                 STATS["utt"] += 1
@@ -404,7 +430,11 @@ async def drain(app, ses: Session, pas=1, sink=None):
     return n
 
 
-INSERT_UTT = "insert into utt(device,start_ms,end_ms,text,lang,engine,flags,agree,alt,emotion,event,spk,who,score,pass,conf,alt2) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+def new_utt_ver() -> str:
+    return secrets.token_hex(8)
+
+
+INSERT_UTT = "insert into utt(device,start_ms,end_ms,text,lang,engine,flags,agree,alt,emotion,event,spk,who,score,pass,conf,alt2,ver) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 
 
 async def flush_later(app, ses: Session):
@@ -413,6 +443,20 @@ async def flush_later(app, ses: Session):
         ses.vad.flush()
         await drain(app, ses)
         ses.end_ms = None                             # 下一包来了算新的一条流
+
+
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import molo_ingest  # noqa: E402
+INGEST = None
+
+
+def get_ingest():
+    """延迟到真正启动 HTTP 服务时才初始化，避免 doctor/pair 等 CLI 写库或碰运行中的队列。"""
+    global INGEST
+    if INGEST is None:
+        INGEST = molo_ingest.AsyncIngestManager(sys.modules[__name__])
+    return INGEST
 
 
 # ---------- 钥匙 ----------
@@ -448,28 +492,33 @@ MASTER_ONLY = ("/v1/pair/new", "/v1/devices")
 
 @web.middleware
 async def guard(req, handler):
-    if req.path == "/health":
-        return await handler(req)
-    ip = client_ip(req)
-    if blocked(ip):
-        return TOO_MANY()
-    if req.path == "/v1/pair" or req.path.startswith("/v1/ota/") or req.path in ADMIN_OPEN or req.path.startswith("/admin/vendor/"):     # 这几个口自己验：配对码 / 那串随机字符 / 后台密码
-        return await handler(req)
-    got = req.headers.get("Authorization", "")
-    if not got and COOKIE in req.cookies:              # 后台网页：认登录后发的 cookie，只能用下面这几个接口；改东西的请求还要带 X-Yuyin: 1（别的网站伪造不了）
-        allowed = (req.method, req.path) in ADMIN_API or (req.method == "DELETE" and req.path.startswith("/v1/labels/"))
-        if allowed and admin_session(req) and (req.method == "GET" or req.headers.get("X-Yuyin") == "1"):
-            req["admin"] = True
+    try:
+        if req.path == "/health":
             return await handler(req)
-        return web.json_response({"error": "unauthorized"}, status=401)
-    master = hmac.compare_digest(got.encode(), f"Bearer {TOKEN}".encode())
-    dev = None if master or not got.startswith("Bearer ") else DEVICES.get(hashlib.sha256(got[7:].encode()).hexdigest())
-    if not master and (dev is None or req.path.startswith(MASTER_ONLY)):
-        note_fail(ip, f"钥匙不对：{req.method} {req.path}")
-        return web.json_response({"error": "unauthorized"}, status=401)
-    FAILS.pop(ip, None)
-    req["device_id"] = dev
-    return await handler(req)
+        ip = client_ip(req)
+        if blocked(ip):
+            return TOO_MANY()
+        if req.path == "/v1/pair" or req.path.startswith("/v1/ota/") or req.path in ADMIN_OPEN or req.path.startswith("/admin/vendor/"):     # 这几个口自己验：配对码 / 那串随机字符 / 后台密码
+            return await handler(req)
+        got = req.headers.get("Authorization", "")
+        if not got and COOKIE in req.cookies:              # 后台网页：认登录后发的 cookie，只能用下面这几个接口；改东西的请求还要带 X-Yuyin: 1（别的网站伪造不了）
+            allowed = (req.method, req.path) in ADMIN_API or (req.method == "DELETE" and req.path.startswith("/v1/labels/"))
+            if allowed and admin_session(req) and (req.method == "GET" or req.headers.get("X-Yuyin") == "1"):
+                req["admin"] = True
+                return await handler(req)
+            return web.json_response({"error": "unauthorized"}, status=401)
+        master = hmac.compare_digest(got.encode(), f"Bearer {TOKEN}".encode())
+        dev = None if master or not got.startswith("Bearer ") else DEVICES.get(hashlib.sha256(got[7:].encode()).hexdigest())
+        if not master and (dev is None or req.path.startswith(MASTER_ONLY)):
+            note_fail(ip, f"钥匙不对：{req.method} {req.path}")
+            return web.json_response({"error": "unauthorized"}, status=401)
+        FAILS.pop(ip, None)
+        req["device_id"] = dev
+        return await handler(req)
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
 
 
 # ---------- 数据后台：登录 ----------
@@ -507,8 +556,13 @@ def admin_session(req) -> bool:
     h, now = hashlib.sha256(tok.encode()).hexdigest(), int(time.time() * 1000)
     row = db.execute("select seen_ms from admin_sessions where token_hash=? and expires_ms>?", (h, now)).fetchone()
     if row and now - (row[0] or 0) > 300_000:
-        db.execute("update admin_sessions set seen_ms=? where token_hash=?", (now, h))
-        db.commit()
+        try:
+            db.execute("update admin_sessions set seen_ms=? where token_hash=?", (now, h))
+            db.commit()
+        except Exception:
+            if db.in_transaction:
+                db.rollback()
+            raise
     return bool(row)
 
 
@@ -622,6 +676,7 @@ async def post_label(req: web.Request):
         cur = db.execute("update labels set a_ms=?, b_ms=?, scene=?, people=?, activity=?, source=?, note=?, wear=?, env=?, private=?, updated_ms=? where id=?",
                          (*vals, now, int(o["id"])))
         if not cur.rowcount:
+            db.rollback()
             return web.json_response({"error": "没有这条标注"}, status=404)
         lid = int(o["id"])
     else:
@@ -660,6 +715,37 @@ async def get_overview(req: web.Request):
         kind = kind_of(sp, mu, top, dbv)
         k[kind] = k.get(kind, 0) + ms
     days = {d: v for d, v in days.items() if d}
+    ing = get_ingest()
+    q_days = ing.days_queue_summary(cut)
+    for d, qv in q_days.items():
+        days.setdefault(d, {}).update(qv)
+    q_sum = ing.status_summary()
+    ps = q_sum.get("phone_sync")
+    phone_fresh = bool(ps and ps.get("freshness") == "fresh")
+    for d, v in days.items():
+        v.setdefault("pending_chunks", 0)
+        v.setdefault("pending_ms", 0)
+        v.setdefault("processing_chunks", 0)
+        v.setdefault("buffered_chunks", 0)
+        v.setdefault("failed_chunks", 0)
+        v["mac_ready"] = (
+            v["pending_chunks"] == 0
+            and v["failed_chunks"] == 0
+            and int(v.get("drafts") or 0) == 0
+        )
+        # P1-14: Distinguish mac_ready vs end-to-end review_ready (requires fresh phone_sync without pending overlap)
+        day_a, day_b = day_bounds(d)
+        ps_rec = (ps or {}).get("recording_state")
+        phone_blocks_day = (
+            not phone_fresh
+            or ps_rec in ("initializing", "storage_error")
+            or bool(ps and (ps.get("storage_error") or int(ps.get("failed_chunks") or 0) > 0))
+        )
+        if phone_fresh and ps and int(ps.get("pending_chunks") or 0) > 0:
+            oldest_p = ps.get("oldest_pending_start_ms")
+            if oldest_p is None or int(oldest_p) < day_b:
+                phone_blocks_day = True
+        v["review_ready"] = v["mac_ready"] and not phone_blocks_day
     keep = app_config().get("retain_days")
     kept = db.execute("select coalesce(sum(bytes),0) from chunks where start_ms>=?", (int((time.time() - keep * 86400) * 1000) if keep else 0,)).fetchone()[0]
     try:
@@ -667,17 +753,25 @@ async def get_overview(req: web.Request):
             asr_ok = r.status == 200
     except (aiohttp.ClientError, asyncio.TimeoutError):
         asr_ok = False
+    if not asr_ok:
+        q_sum["eta_min_low"] = None
+        q_sum["eta_min_high"] = None
     disk = shutil.disk_usage(DATA)
     last = db.execute("select max(received_ms) from chunks").fetchone()[0]
+    last_audio = db.execute("select max(end_ms) from chunks").fetchone()[0]
+    last_rx_row = db.execute("select start_ms from chunks order by received_ms desc limit 1").fetchone()
+    last_rx_audio_start = last_rx_row[0] if last_rx_row else None
     first = db.execute("select min(start_ms) from chunks").fetchone()[0]
     return web.json_response({
         "days": days, "today": datetime.date.today().isoformat(), "now_ms": int(time.time() * 1000),
         "total": {"sentences": db.execute("select count(*) from utt").fetchone()[0], "recorded_ms": db.execute("select coalesce(sum(end_ms-start_ms),0) from chunks").fetchone()[0],
                   "labels": db.execute("select count(*) from labels").fetchone()[0], "labeled_ms": db.execute("select coalesce(sum(b_ms-a_ms),0) from labels").fetchone()[0],
                   "track": db.execute("select count(*) from track").fetchone()[0], "hr": db.execute("select count(*) from hr").fetchone()[0], "first_ms": first},
-        "status": {"version": VERSION, "last_received_ms": last, "asr_ok": asr_ok, "me": STATE["me"], "drafts": db.execute("select count(*) from utt where pass=1").fetchone()[0],
+        "status": {"version": VERSION, "last_received_ms": last, "last_audio_ms": last_audio, "last_received_audio_start_ms": last_rx_audio_start,
+                   "asr_ok": asr_ok, "me": STATE["me"], "drafts": db.execute("select count(*) from utt where pass=1").fetchone()[0],
                    "skipped": STATS["skipped"], "uptime_s": int(time.time() - STATS["started"]), "retain_days": keep, "audio_bytes": kept,
-                   "db_bytes": os.path.getsize(os.path.join(DATA, "yuyin.db")), "disk_free": disk.free, "devices": db.execute("select count(*) from devices where revoked=0").fetchone()[0]}},
+                   "db_bytes": os.path.getsize(os.path.join(DATA, "yuyin.db")), "disk_free": disk.free, "devices": db.execute("select count(*) from devices where revoked=0").fetchone()[0],
+                   **q_sum}},
         dumps=lambda o: json.dumps(o, ensure_ascii=False), headers={"Cache-Control": "no-store"})
 
 
@@ -755,14 +849,18 @@ async def featurizer(app):
     """后台慢慢给定稿的句子算声音特征（新的、整理后换了编号的都会被捡到）。"""
     while True:
         try:
+            if get_ingest().runnable_pending_count() > 0:   # 仅在有可立即执行的转写任务时让路，不被退避设备饿死
+                await asyncio.sleep(5)
+                continue
             rows = db.execute("select id,device,start_ms,end_ms from utt where lvl is null and pass=2 order by start_ms desc limit 40").fetchall()
             for uid, dev, s, e in rows:
                 f = acoustic(dev, s, e) or (-200, None, None, None)
                 db.execute("update utt set lvl=?, snr=?, hf=?, lf=? where id=?", (*f, uid))
+                db.commit()                             # 每次 await 前立刻提交，严禁跨协程持事务
                 await asyncio.sleep(0)
-            db.commit()
             await asyncio.sleep(1 if rows else 30)
         except Exception as e:                          # noqa: BLE001
+            db.rollback()
             log("算声音特征出错：", repr(e))
             await asyncio.sleep(60)
 
@@ -948,6 +1046,7 @@ async def post_lab(req: web.Request):
         if t is not None:
             have["firered"] = t
             db.execute("insert or replace into variants values(?,?,?,?,?,?,?)", (dev, s, e, "firered", t, int((time.time() - t0) * 1000), now))
+            db.commit()                                 # await 下一个 120s 请求前必须先提交，禁止持事务跨 await
     if "denoise" not in have:
         t0 = time.time()
         try:
@@ -956,9 +1055,9 @@ async def post_lab(req: web.Request):
                 if r.status == 200:
                     have["denoise"] = (await r.json()).get("text", "")
                     db.execute("insert or replace into variants values(?,?,?,?,?,?,?)", (dev, s, e, "denoise", have["denoise"], int((time.time() - t0) * 1000), now))
+                    db.commit()
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             pass
-    db.commit()
     return web.json_response({"ok": True, "qwen": text, **have}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
@@ -1865,9 +1964,17 @@ async def get_scene(req: web.Request):
     tr = trust_of(s, cv)
     cols = "id,day,a_ms,b_ms,scene,type,title,body,quote,better,action,score,urgent,urgent_why,ctx,state,created_ms,updated_ms"
     cards = [card_out(r) for r in db.execute(f"select {cols} from cards where day=? and a_ms=? and state in ('new','saved','done') order by urgent desc, score desc", (date, a)).fetchall()]
+    sig = scene_signals(s, rows)
+    if isinstance(sig.get("sleep"), list):
+        # 过滤掉无手表/HealthKit 时 guess_sleep 产生的简略条目，避免 iOS SceneDetail.Sleep 解码缺字段报错
+        valid_sleep = [x for x in sig["sleep"] if isinstance(x, dict) and {"from", "to", "asleep_min", "stages"} <= x.keys()]
+        if valid_sleep:
+            sig["sleep"] = valid_sleep
+        else:
+            sig.pop("sleep", None)
     return web.json_response({"cov": cv, "trust": tr, "why": guess_note(s) or why_missing(s, cv, tr, cd), "cards": cards, "filled": bool(s.get("filled")), "guess": bool(s.get("guess")),
                               "a": s["a"], "b": s["b"], "title": scene_title(s), "scene": s["scene"], "place": s["place"], "source": s["source"], "mode": s.get("mode"),
-                              "signals": scene_signals(s, rows), "judge": honest((ai_rows(date).get(a) or {}).get("body"), tr, s), "summ": summ["body"] if summ else None,
+                              "signals": sig, "judge": honest((ai_rows(date).get(a) or {}).get("body"), tr, s), "summ": summ["body"] if summ else None,
                               "fb": fb_rows(date).get(a)}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 
@@ -2824,52 +2931,7 @@ def parse_frames(body: bytes):
 
 
 async def post_chunk(req: web.Request):
-    try:
-        device, start_ms = req.query.get("device", "phone"), int(req.query["start_ms"])
-    except (KeyError, ValueError):
-        return web.json_response({"error": "需要 start_ms"}, status=400)
-    body = await req.read()
-    frames = parse_frames(body)
-    if frames is None:
-        return web.json_response({"error": "包不完整"}, status=400)
-    if not frames:
-        return web.json_response({"error": "空的"}, status=400)
-    end_ms = start_ms + len(frames) * 10
-    async with LOCK:
-        if db.execute("select 1 from chunks where device=? and start_ms=?", (device, start_ms)).fetchone():
-            return web.json_response({"ok": True, "duplicate": True})        # 手机重传的，收过了
-        ses = SESSIONS.setdefault(device, Session(device))
-        if ses.timer:
-            ses.timer.cancel()
-        if ses.end_ms is None or abs(start_ms - ses.end_ms) > CONTIG_MS:
-            if ses.end_ms is not None:
-                ses.vad.flush()
-                await drain(req.app, ses)
-            ses.reset(start_ms)
-        day = datetime.datetime.fromtimestamp(start_ms / 1000).strftime("%Y-%m-%d")
-        os.makedirs(os.path.join(DATA, "chunks", day), exist_ok=True)
-        with open(os.path.join(DATA, "chunks", day, f"{device}-{start_ms}.opk"), "wb") as f:
-            f.write(body)                              # 原始小包留着，以后能重听、重转
-        pcm = np.concatenate([ses.dec.decode(fr) for fr in frames])
-        if len(pcm) >= RATE * 2:                       # 这一包是什么声音（约 50 毫秒）：记下来，时间轴上「在干什么」用
-            g = await tag(req.app["http"], pcm)
-            if g:
-                db.execute("insert or replace into sound values(?,?,?,?,?,?,?)", (device, start_ms, end_ms, g["speech"], g["music"], g["top"], g["db"]))
-        ses.feed(pcm)
-        ses.end_ms = end_ms
-        lost = sum(1 for fr in frames if not fr)
-        db.execute("insert into chunks values(?,?,?,?,?,?,?)",
-                   (device, start_ms, end_ms, len(frames), lost, len(body), int(time.time() * 1000)))
-        db.commit()
-        STATS["chunks"] += 1
-        await drain(req.app, ses)
-        if req.query.get("final") == "1":
-            ses.vad.flush()
-            await drain(req.app, ses)
-            ses.end_ms = None
-        else:
-            ses.timer = asyncio.create_task(flush_later(req.app, ses))
-    return web.json_response({"ok": True, "frames": len(frames), "lost": lost})
+    return await get_ingest().handle_post_chunk(req)
 
 
 def day_bounds(date: str):
@@ -2940,7 +3002,7 @@ async def get_day(req: web.Request):
         (select count(*)||'.'||coalesce(max(updated_ms),0) from cards where day=?3),
         (select count(*)||'.'||coalesce(max(updated_ms),0) from labels where b_ms>?1 and a_ms<?2),
         (select count(*)||'.'||coalesce(max(created_ms),0) from scene_v5 where day=?3),
-        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone()).encode()).hexdigest()[:20]
+        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + (get_ingest().day_queue_rev(a, b),)).encode()).hexdigest()[:20]
     if req.query.get("rev") == rev:
         return web.json_response({"same": True, "rev": rev})
     rows = db.execute("select id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf from utt where start_ms>=? and start_ms<? order by start_ms, id", (a, b)).fetchall()
@@ -3268,10 +3330,20 @@ async def post_context(req: web.Request):
     return web.json_response({"ok": True, "n": n + m})
 
 
+async def post_molo_client_status(req: web.Request):
+    return await get_ingest().handle_post_client_status(req)
+
+
 async def get_status(req: web.Request):
     last = db.execute("select max(end_ms) from chunks").fetchone()[0]
+    last_rx_row = db.execute("select start_ms from chunks order by received_ms desc limit 1").fetchone()
+    last_rx_audio_start = last_rx_row[0] if last_rx_row else None
+    q = get_ingest().status_summary()
     return web.json_response({"ok": True, "version": VERSION, "uptime_s": int(time.time() - STATS["started"]), "chunks": STATS["chunks"],
-                              "sentences": STATS["utt"], "skipped": STATS["skipped"], "final": STATS["final"], "last_ms": last, "now_ms": int(time.time() * 1000), "rebuild": STATE["rebuild"]})
+                              "sentences": STATS["utt"], "skipped": STATS["skipped"], "final": STATS["final"], "last_ms": last,
+                              "last_audio_ms": last, "last_received_audio_start_ms": last_rx_audio_start,
+                              "now_ms": int(time.time() * 1000), "rebuild": STATE["rebuild"],
+                              **q, "ingest": q})
 
 
 async def health(_req):
@@ -3389,37 +3461,75 @@ async def retention(app):
             cut, n = (time.time() - days * 86400) * 1000, 0
             root = os.path.join(DATA, "chunks")
             for day in sorted(os.listdir(root)):
-                for f in os.listdir(os.path.join(root, day)):
-                    m = re.search(r"-(\d+)\.opk$", f)
-                    if m and int(m.group(1)) < cut:
-                        os.remove(os.path.join(root, day, f))
+                day_dir = os.path.join(root, day)
+                if not os.path.isdir(day_dir):
+                    continue
+                for f in os.listdir(day_dir):
+                    m = re.match(r"^(.*)-(\d+)\.opk$", f)
+                    if m and int(m.group(2)) < cut:
+                        if get_ingest().is_chunk_protected(m.group(1), int(m.group(2))):
+                            continue                    # 仍在异步队列、初稿复核或重转窗口内，禁止删除
+                        os.remove(os.path.join(day_dir, f))
+                        get_ingest().mark_chunk_purged(m.group(1), int(m.group(2)))
                         n += 1
-                if not os.listdir(os.path.join(root, day)):
-                    os.rmdir(os.path.join(root, day))
+                if not os.listdir(day_dir):
+                    os.rmdir(day_dir)
+                    get_ingest()._synced_day_dirs.discard(day_dir)
             if n:
                 log(f"原始声音只留 {days} 天：删了 {n} 个到期的小包")
         await asyncio.sleep(6 * 3600)
 
 
 # ---------- 留着的原始声音：重听、重转、教声音都从这里取 ----------
-def load_streams(a_ms: int, b_ms: int, device=None):
-    """这段时间里留着的小包 → [(设备, 开始时间, 16 位样本)]，连着的小包接成一条。"""
-    q, args = "select device,start_ms from chunks where end_ms>? and start_ms<?", [a_ms, b_ms]
+def load_streams(a_ms: int, b_ms: int, device=None, strict: bool = False):
+    """这段时间里留着的小包 → [(设备, 开始时间, 16 位样本)]，连着的小包接成一条。
+    strict=True（重转专用）：严格校验字节数、帧数、时长、SHA-256 与 Opus 解码，发现缺失或损坏直接回 None，避免覆盖已有定稿。"""
+    q, args = "select device,start_ms,end_ms,frames,bytes from chunks where end_ms>? and start_ms<?", [a_ms, b_ms]
     if device:
         q, args = q + " and device=?", args + [device]
     out, dec, end = [], None, None
-    for dev, start in db.execute(q + " order by device,start_ms", args).fetchall():
+    ing = get_ingest() if strict else None
+    for dev, start, exp_end, exp_frames, exp_bytes in db.execute(q + " order by device,start_ms", args).fetchall():
         day = datetime.datetime.fromtimestamp(start / 1000).strftime("%Y-%m-%d")
+        path = os.path.join(DATA, "chunks", day, f"{dev}-{start}.opk")
         try:
-            frames = parse_frames(open(os.path.join(DATA, "chunks", day, f"{dev}-{start}.opk"), "rb").read())
+            with open(path, "rb") as f:
+                raw = f.read()
         except OSError:
+            if strict:
+                log(f"严格重转中止：缺失原始音频 {dev}-{start}.opk")
+                return None
             continue                                    # 这一包的原始声音已经不在了
+        if strict:
+            if len(raw) != int(exp_bytes):
+                log(f"严格重转中止：字节数不符 {dev}-{start}.opk ({len(raw)} != {exp_bytes})")
+                return None
+            exp_sha = ing.get_expected_sha256(dev, start)
+            if exp_sha and hashlib.sha256(raw).hexdigest() != exp_sha:
+                log(f"严格重转中止：原始音频摘要损坏 {dev}-{start}.opk")
+                return None
+            frames = molo_ingest.parse_frames_strict(raw)
+            if not frames or len(frames) != int(exp_frames) or start + len(frames) * 10 != int(exp_end):
+                log(f"严格重转中止：帧数或时长不符 {dev}-{start}.opk")
+                return None
+        else:
+            frames = parse_frames(raw)
         if not frames:
             continue
         if not out or out[-1][0] != dev or abs(start - end) > CONTIG_MS:
             dec = Opus()
             out.append([dev, start, []])
-        out[-1][2].append(np.concatenate([dec.decode(fr) for fr in frames]))
+        if strict:
+            parts = []
+            for fr in frames:
+                part = dec.decode_checked(fr)
+                if part is None:
+                    log(f"严格重转中止：Opus 帧解码失败 {dev}-{start}.opk")
+                    return None
+                parts.append(part)
+            out[-1][2].append(np.concatenate(parts))
+        else:
+            out[-1][2].append(np.concatenate([dec.decode(fr) for fr in frames]))
         end = start + len(frames) * 10
     return [(dev, start, np.concatenate(parts)) for dev, start, parts in out]
 
@@ -3459,16 +3569,8 @@ async def second_opinion(http, pcm: np.ndarray):
         return None
 
 
-async def tidy(app, dev, a_ms: int, b_ms: int):
-    """第二遍：一段对话停下来之后，把边录边转的初稿整理成定稿。不重转文字，做四件事：
-      1. 当时转写服务不通、用老服务顶上的句子（asr_down），拿留着的原始声音补转一次；
-      2. 孤零零的语气词删掉（别人刚说完、换了个人接的那声「嗯」算回应，留着）；
-      3. 算每句有多可信：两个模型（Qwen3 和 SenseVoice）听到的差不多就可信；差得多的，请第三个模型（FireRedASR）复核，
-         和它也对不上的就是「听不清」——多半是远处的人在说话，字是模型凑出来的，不该当内容显示；
-      4. 同一个人连着说的几句（中间停不到 1.2 秒，合起来不超过 30 秒，可信程度是同一档）并成一段。
-    （试过「按停顿切成大片整段重转」：文字好坏参半，谁说的反而认错更多，所以没用。）"""
-    cols = "id,start_ms,end_ms,text,lang,engine,flags,agree,alt,emotion,event,spk,who,score,conf,alt2"
-    rows = [dict(zip(cols.split(","), r)) for r in db.execute(f"select {cols} from utt where device=? and start_ms>=? and start_ms<=? and pass=1 order by start_ms,id", (dev, a_ms, b_ms)).fetchall()]
+async def _tidy_in_memory(app, dev, rows: list[dict]) -> list[dict]:
+    """在内存中完成初稿整理（补转 asr_down → 去孤立语气词 → 算可信度 → 同人并句），不直接改库。"""
     for r in rows:                                      # 1. 补转
         if "asr_down" not in (r["flags"] or ""):
             continue
@@ -3515,11 +3617,43 @@ async def tidy(app, dev, a_ms: int, b_ms: int):
             p["alt"], p["alt2"] = None, join_text(p["alt2"] or "", r["alt2"] or "") or None
         else:
             out.append(dict(r))
+    return out
+
+
+async def tidy(app, dev, a_ms: int, b_ms: int):
+    """第二遍：一段对话停下来之后，把边录边转的初稿整理成定稿。不重转文字，做四件事：
+      1. 当时转写服务不通、用老服务顶上的句子（asr_down），拿留着的原始声音补转一次；
+      2. 孤零零的语气词删掉（别人刚说完、换了个人接的那声「嗯」算回应，留着）；
+      3. 算每句有多可信：两个模型（Qwen3 和 SenseVoice）听到的差不多就可信；差得多的，请第三个模型（FireRedASR）复核，
+         和它也对不上的就是「听不清」——多半是远处的人在说话，字是模型凑出来的，不该当内容显示；
+      4. 同一个人连着说的几句（中间停不到 1.2 秒，合起来不超过 30 秒，可信程度是同一档）并成一段。
+    （试过「按停顿切成大片整段重转」：文字好坏参半，谁说的反而认错更多，所以没用。）"""
+    cols = "id,start_ms,end_ms,text,lang,engine,flags,agree,alt,emotion,event,spk,who,score,conf,alt2,ver"
+    rows = [dict(zip(cols.split(","), r)) for r in db.execute(f"select {cols} from utt where device=? and start_ms>=? and start_ms<=? and pass=1 order by start_ms,id", (dev, a_ms, b_ms)).fetchall()]
+    orig_snapshot = sorted((r["id"], dev, r["start_ms"], r["end_ms"], r["text"], 1, r["ver"]) for r in rows)
+    out = await _tidy_in_memory(app, dev, rows)
+    orig_ids = [r["id"] for r in rows]
+    if not orig_ids:
+        return 0, 0
+    marks = ",".join("?" * len(orig_ids))
     async with LOCK:
-        db.execute("delete from utt where device=? and start_ms>=? and start_ms<=? and pass=1", (dev, a_ms, b_ms))
-        db.executemany(INSERT_UTT, [(dev, r["start_ms"], r["end_ms"], r["text"], r["lang"], r["engine"], r["flags"], r["agree"], r["alt"], r["emotion"], r["event"],
-                                     r["spk"], r["who"], r["score"], 2, r["conf"], r["alt2"]) for r in out])
-        db.commit()
+        try:
+            cur_snap = sorted(
+                db.execute(
+                    f"select id,device,start_ms,end_ms,text,pass,ver from utt where id in ({marks})",
+                    orig_ids,
+                ).fetchall()
+            )
+            if cur_snap != orig_snapshot:
+                return 0, 0                             # 快照已被并发定稿或重转（含 ID 复用）修改，放弃提交避免覆盖或重复
+            db.execute(f"delete from utt where pass=1 and id in ({marks})", orig_ids)
+            db.executemany(INSERT_UTT, [(dev, r["start_ms"], r["end_ms"], r["text"], r["lang"], r["engine"], r["flags"], r["agree"], r["alt"], r["emotion"], r["event"],
+                                         r["spk"], r["who"], r["score"], 2, r["conf"], r["alt2"], new_utt_ver()) for r in out])
+            db.commit()
+        except Exception:
+            if db.in_transaction:
+                db.rollback()
+            raise
     STATS["final"] += 1
     return len(rows), len(out)
 
@@ -3536,6 +3670,11 @@ async def finalizer(app):
                 else:
                     groups.append((dev, [(s, e)]))
             for dev, utts in groups:
+                limit_ms = get_ingest().finalizable_until_ms(dev)
+                if limit_ms is not None:
+                    utts = [u for u in utts if u[1] <= limit_ms]
+                    if not utts:
+                        continue
                 a, b = utts[0][0], utts[-1][0]
                 if utts[-1][1] > now - FINAL_AFTER_MS:  # 还在说：只有说了很久的才先把前面的做掉（在一处停顿上切开）
                     old = [i for i in range(len(utts) - 1) if utts[i][1] < now - FINAL_AFTER_MS and utts[i + 1][0] - utts[i][1] >= 1500]
@@ -3551,8 +3690,10 @@ async def finalizer(app):
 
 async def redo(app, dev, a_ms: int, b_ms: int):
     """用留着的原始声音把 [a, b] 重新转一遍（走现在的整套流程：拉音量 → 切句 → 判是不是说话 → 转写），转完一次换掉原来的，再整理成定稿。
-    回新的句子数；原始声音不在了回 0（原来的文字不动）；转写服务不通回 None。"""
-    streams = load_streams(a_ms, b_ms, dev)
+    回新的句子数；原始声音不在了或损坏回 0（原来的文字不动）；转写服务不通回 None。"""
+    streams = load_streams(a_ms, b_ms, dev, strict=True)
+    if streams is None:
+        return 0
     covered = sum(max(0, min(start + len(pcm) * 1000 // RATE, b_ms) - max(start, a_ms)) for _d, start, pcm in streams)
     if covered < 0.5 * (b_ms - a_ms):
         return 0
@@ -3564,15 +3705,31 @@ async def redo(app, dev, a_ms: int, b_ms: int):
             ses.feed(pcm[i:i + RATE * 10])
             if await drain(app, ses, pas=1, sink=rows) is None:
                 return None
-        ses.vad.flush()
+        molo_ingest._flush_session_vad(ses)
         if await drain(app, ses, pas=1, sink=rows) is None:
             return None
-    rows = [r for r in rows if a_ms <= r[1] <= b_ms]
+    rows = [r for r in rows if a_ms <= r[1] < b_ms]
+    # P0-E: 先在内存中完成定稿整理（含语气词过滤与复核），确认最终非空后再原子替换旧稿，避免原定稿被空结果清空
+    row_keys = ("device", "start_ms", "end_ms", "text", "lang", "engine", "flags", "agree", "alt",
+                "emotion", "event", "spk", "who", "score", "pass", "conf", "alt2", "ver")
+    draft_dicts = [dict(zip(row_keys, r)) for r in rows]
+    out = await _tidy_in_memory(app, dev, draft_dicts) if draft_dicts else []
     async with LOCK:
-        db.execute("delete from utt where device=? and start_ms>=? and start_ms<=?", (dev, a_ms, b_ms))
-        db.executemany(INSERT_UTT, rows)
-        db.commit()
-    return (await tidy(app, dev, a_ms, b_ms))[1]
+        try:
+            existing_n = db.execute("select count(*) from utt where device=? and start_ms>=? and start_ms<?", (dev, a_ms, b_ms)).fetchone()[0]
+            if not out and existing_n > 0:
+                log(f"严格重转保底：[{a_ms}, {b_ms}) 整理后最终结果为空，保留原有 {existing_n} 条记录不覆盖")
+                return 0
+            db.execute("delete from utt where device=? and start_ms>=? and start_ms<?", (dev, a_ms, b_ms))
+            db.executemany(INSERT_UTT, [(dev, r["start_ms"], r["end_ms"], r["text"], r["lang"], r["engine"], r["flags"], r["agree"], r["alt"], r["emotion"], r["event"],
+                                         r["spk"], r["who"], r["score"], 2, r["conf"], r["alt2"], new_utt_ver()) for r in out])
+            db.commit()
+        except Exception:
+            if db.in_transaction:
+                db.rollback()
+            raise
+    STATS["final"] += 1
+    return len(out)
 
 
 async def tag_missing(app, a_ms: int, b_ms: int):
@@ -3583,25 +3740,30 @@ async def tag_missing(app, a_ms: int, b_ms: int):
         pcm = clip(start, end, dev)
         g = await tag(app["http"], pcm) if len(pcm) >= RATE * 2 else None
         if g:
-            db.execute("insert or replace into sound values(?,?,?,?,?,?,?)", (dev, start, end, g["speech"], g["music"], g["top"], g["db"]))
+            try:
+                db.execute("insert or replace into sound values(?,?,?,?,?,?,?)", (dev, start, end, g["speech"], g["music"], g["top"], g["db"]))
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
             n += 1
             if n % 30 == 0:
-                db.commit()
                 await asyncio.sleep(0)
-    db.commit()
     return n
 
 
 async def rebuild(app, a_ms: int, b_ms: int):
     """把这段时间重转一遍：先补声音类型，再一条流一条流地转，转完一条换一条的文字。"""
-    streams = [(dev, start, start + len(pcm) * 1000 // RATE) for dev, start, pcm in load_streams(a_ms, b_ms)]
-    STATE["rebuild"] = {"running": True, "done": 0, "total": len(streams), "sentences": 0, "started_ms": int(time.time() * 1000)}
+    STATE["rebuild"] = {"running": True, "done": 0, "total": 0, "sentences": 0, "started_ms": int(time.time() * 1000)}
     try:
+        streams = [(dev, start, start + len(pcm) * 1000 // RATE) for dev, start, pcm in load_streams(a_ms, b_ms)]
+        STATE["rebuild"]["total"] = len(streams)
         tagged = await tag_missing(app, a_ms, b_ms)
         for dev, start, end in streams:
             live = SESSIONS.get(dev)
-            if live and live.end_ms is not None and end >= live.base_ms:
-                continue                                # 这条还在录，不动它
+            if (live and live.end_ms is not None and end >= live.base_ms) or get_ingest().has_overlap(start, end, dev):
+                continue                                # 这条还在录或仍在异步队列中，不动它
             n = await redo(app, dev, start, end)
             if n is None:
                 raise RuntimeError("转写服务不通")
@@ -3625,6 +3787,9 @@ async def post_retranscribe(req: web.Request):
             a, b = day_bounds(req.query["date"])
         except (KeyError, ValueError):
             return web.json_response({"error": "要 date=YYYY-MM-DD 或 all=1"}, status=400)
+    if get_ingest().has_overlap(a, b):
+        return web.json_response({"error": "该时间段仍有音频排队转写中，请稍后再重转"}, status=409)
+    STATE["rebuild"] = {"running": True, "done": 0, "total": 0, "sentences": 0, "started_ms": int(time.time() * 1000)}
     req.app["tasks"].add(t := asyncio.create_task(rebuild(req.app, a, b)))
     t.add_done_callback(req.app["tasks"].discard)
     return web.json_response({"ok": True})
@@ -3644,12 +3809,16 @@ async def relabel(app, a_ms: int, b_ms: int):
                     g = await r.json() if r.status == 200 else {}
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 break
-        db.execute("update utt set who=?, score=? where id=?", (who_of(g), g.get("score"), uid))
+        try:
+            db.execute("update utt set who=?, score=?, ver=? where id=?", (who_of(g), g.get("score"), new_utt_ver(), uid))
+            db.commit()
+        except Exception:
+            if db.in_transaction:
+                db.rollback()
+            raise
         n += 1
         if n % 50 == 0:
-            db.commit()
             await asyncio.sleep(0)
-    db.commit()
     log(f"重新认了一遍人：{n} 句")
 
 
@@ -4346,11 +4515,19 @@ async def put_focus(req: web.Request):
 
 async def on_start(app):
     app["http"] = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
-    app["tasks"] = {asyncio.create_task(retention(app)), asyncio.create_task(finalizer(app)), asyncio.create_task(featurizer(app)), asyncio.create_task(analyst(app))}
+    app["tasks"] = {
+        get_ingest().start(app),
+        asyncio.create_task(retention(app)),
+        asyncio.create_task(finalizer(app)),
+        asyncio.create_task(featurizer(app)),
+        asyncio.create_task(analyst(app)),
+    }
     await refresh_me(app["http"])
 
 
 async def on_stop(app):
+    if INGEST is not None:
+        await INGEST.stop()
     await app["http"].close()
 
 
@@ -4457,7 +4634,8 @@ def main():
                     web.get("/v1/sparks", get_sparks), web.post("/v1/sparks", post_spark), web.post("/v1/sparks/synthesize", post_sparks_synthesize),
                     web.post("/v1/sparks/rescue/{id}", post_spark_rescue), web.post("/v1/sparks/{id}", post_spark_update),
                     web.post("/v1/ask", post_ask), web.get("/v1/observability/today", get_observability),
-                    web.get("/v1/prefs/focus", get_focus), web.put("/v1/prefs/focus", put_focus), web.get("/v1/marks", get_marks)])
+                    web.get("/v1/prefs/focus", get_focus), web.put("/v1/prefs/focus", put_focus), web.get("/v1/marks", get_marks),
+                    web.post("/v1/molo/client_status", post_molo_client_status)])
     log(f"余音服务 {VERSION} 启动：0.0.0.0:{PORT}，数据在 {DATA}，转写走 {ASR}（备用 {VOICE}）")
     web.run_app(app, host="0.0.0.0", port=PORT, print=None)
 

@@ -116,7 +116,7 @@ struct HomeView: View {
         switch pendant.link {
         case .scanning, .connecting: return Range(big: String(localized: "正在连接…"), bar: Double(pendant.lastBattery ?? 0) / 100, barColor: grey, line: last, dot: .yellow, state: String(localized: "在找吊坠"))
         case .bluetoothOff: return Range(big: String(localized: "蓝牙关着"), line: String(localized: "打开手机蓝牙后自动连上"), dot: Color(red: 1, green: 0.42, blue: 0.35), state: String(localized: "蓝牙关着"))
-        case .denied: return Range(big: String(localized: "没有蓝牙权限"), line: String(localized: "去 iPhone 设置 → 余音 → 蓝牙"), dot: Color(red: 1, green: 0.42, blue: 0.35), state: String(localized: "没权限"))
+        case .denied: return Range(big: String(localized: "没有蓝牙权限"), line: String(localized: "去 iPhone 设置 → Molo → 蓝牙"), dot: Color(red: 1, green: 0.42, blue: 0.35), state: String(localized: "没权限"))
         case .unsupported: return Range(big: String(localized: "没有蓝牙"), line: String(localized: "这台设备连不了吊坠"), state: String(localized: "不支持"))
         default: return Range(big: String(localized: "没连上"), bar: Double(pendant.lastBattery ?? 0) / 100, barColor: grey,
                               line: last + (pendant.lastSeen.map { " · " + String(localized: "\(Self.ago($0))断开") } ?? ""), dot: Color(red: 1, green: 0.42, blue: 0.35), state: String(localized: "已断开"))
@@ -128,7 +128,7 @@ struct HomeView: View {
         let bad = r.dot == Color(red: 1, green: 0.42, blue: 0.35) || r.dot == .red
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
-                Text("Yuyin").font(.custom("Georgia", size: 31)).tracking(0.6).shadow(color: Color(red: 0.06, green: 0.07, blue: 0.15).opacity(0.25), radius: 7, y: 2)
+                Text(verbatim: "Molo").font(.custom("Georgia", size: 31)).tracking(0.6).shadow(color: Color(red: 0.06, green: 0.07, blue: 0.15).opacity(0.25), radius: 7, y: 2)
                 Spacer()
                 Button { sheet = .link } label: {
                     HStack(spacing: 6) {
@@ -244,14 +244,18 @@ struct HomeView: View {
         return L10n.date(d, zh: "M月d日", en: "MMMd") + " "
     }
 
-    /// 标记这一刻：记在家里的电脑上；曲线末端马上落一个点
+    /// 标记这一刻：先原子落盘手机离线队列，写盘成功才给触觉与脉冲反馈（P1-15）
     private func mark() {
         let t = nowMs()
+        guard app.context.addMark(t) else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            return
+        }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         withAnimation(.spring(duration: 0.25)) { markPulse = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { withAnimation(.easeOut(duration: 0.3)) { markPulse = false } }
         Task {
-            _ = try? await Server.call("/v1/marks", method: "POST", json: ["device": Config.deviceID, "t": t])
+            try? await Task.sleep(nanoseconds: 500_000_000)
             await app.refreshToday()
             await rhythm.load()
         }
@@ -572,6 +576,8 @@ struct LinkSheet: View {
             .confirmationDialog("解除和 \(pendant.name) 的绑定？", isPresented: $confirmUnbind, titleVisibility: .visible) {
                 Button("解除绑定", role: .destructive) { pendant.unbind() }
             } message: { Text("之后要再用它，得重新添加；还要到 iPhone 设置 → 蓝牙 里忽略它。") }
+            .onAppear { pendant.setNearbyScanning(true) }
+            .onDisappear { pendant.setNearbyScanning(false) }
         }
     }
 }

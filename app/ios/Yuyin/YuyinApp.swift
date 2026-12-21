@@ -30,8 +30,6 @@ struct RootView: View {
             SettingsView().tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
         }
         .onAppear {
-            link.onChange = { [store = app.store, context = app.context] in store.kick(); context.flush() }
-            link.start()
             if !ProcessInfo.processInfo.arguments.contains("-shot") {      // 截图时不弹权限。一个接一个问：通知 → 健康（新加的几样）→ 日历
                 Task { await Notifier.shared.askAsync(); await app.context.askNew() }
             }

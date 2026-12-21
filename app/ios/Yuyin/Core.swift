@@ -1,5 +1,8 @@
+import Combine
 import Foundation
+import Security
 import SwiftUI
+import UIKit
 import os
 
 /// 钥匙和几个启动参数。地址表在 ServerLink 里（Net.swift）。
@@ -10,19 +13,44 @@ enum Config {
         UserDefaults.standard.string(forKey: "serverURL") ?? plist("YuyinURL")
     }
     private static let tokenBox = Atomic<String?>(nil)
-    /// 钥匙在钥匙串里。0.1 版放在偏好设置或安装包里的，第一次读到时搬进钥匙串。
+    /// 钥匙在钥匙串里。若设备尚未首次解锁导致 Keychain 暂不可读，不缓存空串，待解锁/回前台自动重试读取。
     static var token: String {
         get {
             if let t = tokenBox.value { return t }
-            var t = Keychain.get("token") ?? ""
-            if t.isEmpty {
-                t = UserDefaults.standard.string(forKey: "token") ?? plist("YuyinToken")
-                if !t.isEmpty { Keychain.set("token", t); UserDefaults.standard.removeObject(forKey: "token") }
+            let (kc, status) = Keychain.getWithStatus("token")
+            if status == errSecSuccess, let kc, !kc.isEmpty {
+                tokenBox.value = kc
+                return kc
             }
-            tokenBox.value = t
-            return t
+            if status != errSecItemNotFound && status != errSecSuccess {
+                // 暂时不可访问（例如重启未首次解锁），绝不把空串永久缓存
+                return ""
+            }
+            let legacy = UserDefaults.standard.string(forKey: "token") ?? plist("YuyinToken")
+            if !legacy.isEmpty {
+                if Keychain.set("token", legacy) {
+                    UserDefaults.standard.removeObject(forKey: "token")
+                    tokenBox.value = legacy
+                }
+                return legacy
+            }
+            tokenBox.value = ""
+            return ""
         }
-        set { Keychain.set("token", newValue); UserDefaults.standard.removeObject(forKey: "token"); tokenBox.value = newValue }
+        set {
+            _ = saveToken(newValue)
+        }
+    }
+    @discardableResult
+    static func saveToken(_ newValue: String) -> Bool {
+        guard Keychain.set("token", newValue) else { return false }
+        UserDefaults.standard.removeObject(forKey: "token")
+        tokenBox.value = newValue
+        return true
+    }
+    static func reloadToken() {
+        tokenBox.value = nil
+        _ = token
     }
     static let deviceID: String = {
         if let s = UserDefaults.standard.string(forKey: "deviceID") { return s }
@@ -48,9 +76,17 @@ enum Config {
 
 /// 调试日志：Xcode 控制台 / `devicectl --console` 看 print，Console.app 里按子系统（= 包名）过滤看 os 日志。
 private let osLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "yuyin", category: "app")
+private let logLock = NSLock()
+private let logFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss.SSS"
+    return f
+}()
 func log(_ s: String) {
-    let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
-    print("[余音 \(f.string(from: Date()))] \(s)")
+    logLock.lock()
+    let ts = logFormatter.string(from: Date())
+    logLock.unlock()
+    print("[Molo \(ts)] \(s)")
     osLog.notice("\(s, privacy: .public)")
 }
 
@@ -297,6 +333,7 @@ final class AppModel: ObservableObject {
     let pendant: Pendant
     let context = ContextCollector()
     let dog: Watchdog                       // 0.9：设备有没有问题（有问题才说）
+    let deadman = DeadmanMonitor()          // 统一滚动失联哨兵（App 被系统强杀仍可触发）
     @Published var date = Date()
     /// 场景在这里算一次（以前每次重画都算好几遍，吊坠连着时每秒重画一次，滑动会卡）
     @Published var day: DayData? { didSet { scenes = day?.dayScenes() ?? [] } }
@@ -316,6 +353,53 @@ final class AppModel: ObservableObject {
         pendant = Pendant(store: store)
         dog = Watchdog(pendant: pendant, store: store, context: context)
         pendant.onDiag = { [context] d in context.pendantEvent(d) }
+
+        // 统一在 start() 之前安装所有回调，杜绝早期事件早于回调注入到达的竞态
+        store.onAudioPersisted = { [deadman] streamGen in deadman.noteAudioPersisted(streamGen: streamGen) }
+        pendant.onUnexpectedDisconnect = { [deadman] disconnectedGen in
+            deadman.noteUnexpectedDisconnect(disconnectedStreamGen: disconnectedGen)
+        }
+        pendant.onDesiredRecordingChanged = { [deadman] active in deadman.setMonitoring(active) }
+        store.statusContextProvider = { [weak pendant, weak context] in
+            let snap = pendant?.syncSnapshot() ?? ("unknown", "unknown", nil)
+            return ChunkStore.StatusContext(
+                recordingState: snap.recordingState,
+                pendantLink: snap.pendantLink,
+                pendantBattery: snap.pendantBattery,
+                trackPending: context?.trackPendingCount ?? 0,
+                locationState: context?.locationState ?? "unknown"
+            )
+        }
+        deadman.reconcileOnLaunch(monitoring: pendant.wantsActiveRecording)
+
+        // 依赖注入与回调安装完毕后统一启动磁盘索引扫描与蓝牙管理器
+        store.start()
+        pendant.start()
+
+        // 应用级启动网络探测与上传联动（不依赖 RootView.onAppear，确保 BLE 后台冷启动也能同步）
+        ServerLink.shared.onChange = { [store, context] in
+            store.kick()
+            context.flush()
+            store.reportClientStatusNow()
+        }
+        ServerLink.shared.start()
+
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [store, pendant] _ in
+            pendant.onEnterBackground()
+            store.onEnterBackground()
+        }
+        nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [store, pendant, deadman] _ in
+            Config.reloadToken()
+            pendant.onEnterForeground()
+            store.onEnterForeground()
+            deadman.reconcileOnLaunch(monitoring: pendant.wantsActiveRecording)
+        }
+        nc.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [store] _ in
+            Config.reloadToken()
+            store.onProtectedDataAvailable()
+        }
+
         let args = ProcessInfo.processInfo.arguments                 // 截图用：-tab 1 直接打开第二栏
         if let i = args.firstIndex(of: "-tab"), i + 1 < args.count, let t = Int(args[i + 1]) { tab = t }
         if let b = Config.arg("-back") { date = Calendar.current.date(byAdding: .day, value: -Int(b), to: date) ?? date }     // -back 1：打开时看昨天
