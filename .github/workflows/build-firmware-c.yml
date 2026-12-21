@@ -1,0 +1,245 @@
+name: Build Molo Firmware (LED C+)
+on:
+  workflow_dispatch:
+
+jobs:
+  build-fw:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gperf device-tree-compiler python3-venv
+
+      - name: Build Yuyin yy5 with Molo LED C+
+        run: |
+          set -euo pipefail
+          HERE="$PWD/firmware"
+          FW_HOME="$HOME/yuyin-fw"
+          SDKV=0.16.8
+          mkdir -p "$FW_HOME" && cd "$FW_HOME"
+
+          python3 -m venv venv
+          venv/bin/pip -q install west adafruit-nrfutil
+          export PATH="$FW_HOME/venv/bin:$PATH"
+
+          rel="https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v$SDKV"
+          curl -fL -o sdk.tar.xz "$rel/zephyr-sdk-${SDKV}_linux-x86_64_minimal.tar.xz"
+          tar xf sdk.tar.xz && rm sdk.tar.xz
+          (
+            cd "zephyr-sdk-$SDKV"
+            curl -fL -o arm.tar.xz "$rel/toolchain_linux-x86_64_arm-zephyr-eabi.tar.xz"
+            tar xf arm.tar.xz && rm arm.tar.xz
+            cmake -P cmake/zephyr_sdk_export.cmake
+          )
+
+          west init -m https://github.com/nrfconnect/sdk-nrf --mr v2.7.0 ncs
+          (
+            cd ncs
+            west config manifest.group-filter -- -babblesim,-optional
+            west update -o=--depth=1 -n --narrow
+            pip -q install -r zephyr/scripts/requirements-base.txt -r nrf/scripts/requirements-build.txt
+          )
+
+          git clone -q --depth 1 --branch Friend_v1.0.4 --filter=blob:none --sparse https://github.com/BasedHardware/omi omi-1.0.4
+          git -C omi-1.0.4 sparse-checkout set firmware/firmware_v1.0
+          rm -rf src && cp -R omi-1.0.4/firmware/firmware_v1.0 src
+          ( cd src && git init -q && git apply "$HERE/yuyin-on-friend-1.0.4.patch" )
+
+          cat > src/src/main.c <<'EOF'
+          #include <zephyr/bluetooth/conn.h>
+          #include <zephyr/kernel.h>
+          #include "transport.h"
+          #include "mic.h"
+          #include "utils.h"
+          #include "led.h"
+          #include "config.h"
+          #include "audio.h"
+          #include "codec.h"
+
+          static void codec_handler(uint8_t *data, size_t len)
+          {
+              broadcast_audio_packets(data, len);
+          }
+
+          static void mic_handler(int16_t *buffer)
+          {
+              codec_receive_pcm(buffer, MIC_BUFFER_SAMPLES);
+          }
+
+          void bt_ctlr_assert_handle(char *name, int type)
+          {
+              if (name != NULL) {
+                  printk("Bt assert-> %s", name);
+              }
+          }
+
+          bool is_connected = false;
+          bool is_charging = false;
+
+          enum led_mode {
+              LED_MODE_BOOT = 0,
+              LED_MODE_CONNECT_ON,
+              LED_MODE_STEALTH,
+              LED_MODE_RED_WAIT,
+              LED_MODE_RED_ON,
+          };
+
+          static struct k_spinlock led_lock;
+          static struct bt_conn *active_enc_conn;
+          static uint32_t enc_gen;
+          static bool boot_done;
+          static enum led_mode cur_mode = LED_MODE_BOOT;
+          static uint32_t seen_gen;
+          static int64_t blue_off_at;
+          static struct k_work_delayable led_work;
+
+          static void led_all_off(void)
+          {
+              set_led_red(false);
+              set_led_green(false);
+              set_led_blue(false);
+          }
+
+          static void led_work_handler(struct k_work *work)
+          {
+              ARG_UNUSED(work);
+              k_spinlock_key_t key = k_spin_lock(&led_lock);
+              bool ready = boot_done;
+              bool enc = (active_enc_conn != NULL);
+              uint32_t gen = enc_gen;
+              k_spin_unlock(&led_lock, key);
+
+              if (!ready) {
+                  return;
+              }
+
+              if (enc) {
+                  if (gen != seen_gen) {
+                      /* 新加密连接：蓝灯亮满 300ms 后进入隐身 */
+                      seen_gen = gen;
+                      led_all_off();
+                      set_led_blue(true);
+                      cur_mode = LED_MODE_CONNECT_ON;
+                      blue_off_at = k_uptime_get() + 300;
+                      k_work_reschedule(&led_work, K_MSEC(300));
+                  } else if (cur_mode == LED_MODE_CONNECT_ON) {
+                      int64_t rem = blue_off_at - k_uptime_get();
+                      if (rem > 0) {
+                          k_work_reschedule(&led_work, K_MSEC(rem));
+                      } else {
+                          led_all_off();
+                          cur_mode = LED_MODE_STEALTH;
+                      }
+                  }
+                  return;
+              }
+
+              if (cur_mode == LED_MODE_BOOT || cur_mode == LED_MODE_CONNECT_ON || cur_mode == LED_MODE_STEALTH) {
+                  led_all_off();
+                  cur_mode = LED_MODE_RED_WAIT;
+                  k_work_reschedule(&led_work, K_MSEC(2000));
+              } else if (cur_mode == LED_MODE_RED_ON) {
+                  set_led_red(false);
+                  cur_mode = LED_MODE_RED_WAIT;
+                  k_work_reschedule(&led_work, K_MSEC(1920));
+              } else {
+                  led_all_off();
+                  set_led_red(true);
+                  cur_mode = LED_MODE_RED_ON;
+                  k_work_reschedule(&led_work, K_MSEC(80));
+              }
+          }
+
+          static void molo_led_security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err)
+          {
+              if (!err && level >= BT_SECURITY_L2) {
+                  k_spinlock_key_t key = k_spin_lock(&led_lock);
+                  bool changed = (active_enc_conn != conn);
+                  active_enc_conn = conn;
+                  if (changed) {
+                      enc_gen++;
+                  }
+                  bool ready = boot_done;
+                  k_spin_unlock(&led_lock, key);
+                  if (ready && changed) {
+                      k_work_reschedule(&led_work, K_NO_WAIT);
+                  }
+              }
+          }
+
+          static void molo_led_disconnected(struct bt_conn *conn, uint8_t reason)
+          {
+              ARG_UNUSED(reason);
+              k_spinlock_key_t key = k_spin_lock(&led_lock);
+              bool was_active = (active_enc_conn == conn);
+              if (was_active) {
+                  active_enc_conn = NULL;
+              }
+              bool ready = boot_done;
+              k_spin_unlock(&led_lock, key);
+              if (ready && was_active) {
+                  k_work_reschedule(&led_work, K_NO_WAIT);
+              }
+          }
+
+          BT_CONN_CB_DEFINE(molo_led_conn_cb) = {
+              .disconnected = molo_led_disconnected,
+              .security_changed = molo_led_security_changed,
+          };
+
+          int main(void)
+          {
+              k_work_init_delayable(&led_work, led_work_handler);
+              ASSERT_OK(led_start());
+              led_all_off();
+
+              ASSERT_OK(transport_start());
+
+              set_codec_callback(codec_handler);
+              ASSERT_OK(codec_start());
+
+              set_mic_callback(mic_handler);
+              ASSERT_OK(mic_start());
+
+              /* 开机回执：蓝灯 300ms → 灭 150ms */
+              set_led_blue(true);
+              k_msleep(300);
+              led_all_off();
+              k_msleep(150);
+
+              k_spinlock_key_t key = k_spin_lock(&led_lock);
+              boot_done = true;
+              k_spin_unlock(&led_lock, key);
+              k_work_reschedule(&led_work, K_NO_WAIT);
+
+              while (1) {
+                  k_sleep(K_FOREVER);
+              }
+
+              return 0;
+          }
+          EOF
+
+          export ZEPHYR_SDK_INSTALL_DIR="$FW_HOME/zephyr-sdk-$SDKV"
+          export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
+          (
+            cd ncs
+            west build -b xiao_ble/nrf52840/sense --pristine always -d "$FW_HOME/build" "$FW_HOME/src" -- \
+              -DNCS_TOOLCHAIN_VERSION=NONE -DDTC_OVERLAY_FILE="$FW_HOME/src/dts.overlay"
+          )
+
+          mkdir -p "$HERE/out"
+          adafruit-nrfutil dfu genpkg --dev-type 0x0052 --dev-revision 0xCE68 \
+            --application "$FW_HOME/build/zephyr/zephyr.hex" "$HERE/out/yuyin-molo-c.zip"
+          cp "$FW_HOME/build/zephyr/zephyr.uf2" "$HERE/out/yuyin-molo-c.uf2"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yuyin-molo-c-firmware
+          path: |
+            firmware/out/yuyin-molo-c.uf2
+            firmware/out/yuyin-molo-c.zip
+          retention-days: 14
