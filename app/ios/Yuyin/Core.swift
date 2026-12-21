@@ -361,7 +361,8 @@ final class AppModel: ObservableObject {
         }
         pendant.onDesiredRecordingChanged = { [deadman] active in deadman.setMonitoring(active) }
         store.statusContextProvider = { [weak pendant, weak context] in
-            let snap = pendant?.syncSnapshot() ?? ("unknown", "unknown", nil)
+            let snap: (recordingState: String, pendantLink: String, pendantBattery: Int?) =
+                pendant?.syncSnapshot() ?? ("unknown", "unknown", nil)
             return ChunkStore.StatusContext(
                 recordingState: snap.recordingState,
                 pendantLink: snap.pendantLink,
