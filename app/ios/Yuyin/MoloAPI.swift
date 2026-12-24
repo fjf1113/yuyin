@@ -355,6 +355,11 @@ enum MoloAPI {
 
 // MARK: - 离线优先场景标记队列（白天公司随时标，回家自动同步给 M1）
 
+struct MoloMarkUpsertResp: Decodable {
+    let ok: Bool?
+    let mark: MoloContextMark?
+}
+
 struct PendingContextMark: Codable, Identifiable, Equatable {
     let local_id: String
     let date: String
@@ -366,6 +371,41 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
     let note: String
     let exclude_from_review: Bool
     var id: String { local_id }
+
+    init(
+        local_id: String,
+        date: String,
+        start_ms: Int,
+        end_ms: Int?,
+        tag: String,
+        location: String,
+        title: String,
+        note: String,
+        exclude_from_review: Bool
+    ) {
+        self.local_id = local_id
+        self.date = date
+        self.start_ms = start_ms
+        self.end_ms = end_ms
+        self.tag = tag
+        self.location = location
+        self.title = title
+        self.note = note
+        self.exclude_from_review = exclude_from_review
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        local_id = try c.decode(String.self, forKey: .local_id)
+        date = try c.decode(String.self, forKey: .date)
+        start_ms = try c.decode(Int.self, forKey: .start_ms)
+        end_ms = try c.decodeIfPresent(Int.self, forKey: .end_ms)
+        tag = try c.decode(String.self, forKey: .tag)
+        location = try c.decodeIfPresent(String.self, forKey: .location) ?? ""
+        title = try c.decode(String.self, forKey: .title)
+        note = try c.decode(String.self, forKey: .note)
+        exclude_from_review = try c.decode(Bool.self, forKey: .exclude_from_review)
+    }
 
     func toDisplayMark() -> MoloContextMark {
         MoloContextMark(
@@ -390,6 +430,7 @@ final class MoloMarkQueue: ObservableObject {
     @Published private(set) var flushing = false
 
     private let storeKey = "molo_pending_context_marks_v1"
+    private var cancelledIds = Set<String>()
 
     private init() {
         if let d = UserDefaults.standard.data(forKey: storeKey),
@@ -404,16 +445,24 @@ final class MoloMarkQueue: ObservableObject {
         }
     }
 
+    private func locationPersisted(_ expected: String, resp: MoloMarkUpsertResp) -> Bool {
+        let want = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !want.isEmpty else { return resp.ok ?? true }
+        let got = (resp.mark?.location ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (resp.ok ?? true) && got == want
+    }
+
     func marks(for dateStr: String) -> [MoloContextMark] {
         pending.filter { $0.date == dateStr }.map { $0.toDisplayMark() }
     }
 
     func removeLocal(_ localId: String) {
+        cancelledIds.insert(localId)
         pending.removeAll { $0.local_id == localId }
         save()
     }
 
-    /// 优先直连 M1 提交（携带稳定 mark_id 幂等防重）；若当前在公司/断网，原子写入本地队列，回家自动补发
+    /// 优先直连 M1 提交（携带稳定 mark_id 幂等防重）；若当前在公司/断网或旧服务端未回显地点，原子写入本地队列，回家自动补发
     @discardableResult
     func submit(
         date: String,
@@ -439,8 +488,11 @@ final class MoloMarkQueue: ObservableObject {
         ]
         if let e = endMs { payload["end_ms"] = e }
         do {
-            _ = try await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloSimpleResp.self, timeout: 10)
-            return true
+            let resp = try await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloMarkUpsertResp.self, timeout: 10)
+            if locationPersisted(location, resp: resp) {
+                return true
+            }
+            throw URLError(.cannotParseResponse)
         } catch {
             let item = PendingContextMark(
                 local_id: stableId,
@@ -467,6 +519,10 @@ final class MoloMarkQueue: ObservableObject {
             defer { flushing = false }
             var succeededIds = Set<String>()
             for item in snapshot {
+                guard pending.contains(where: { $0.local_id == item.local_id }),
+                      !cancelledIds.contains(item.local_id) else {
+                    continue
+                }
                 var payload: [String: Any] = [
                     "mark_id": item.local_id,
                     "date": item.date,
@@ -479,8 +535,14 @@ final class MoloMarkQueue: ObservableObject {
                     "source": "ios",
                 ]
                 if let e = item.end_ms { payload["end_ms"] = e }
-                if (try? await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloSimpleResp.self, timeout: 10)) != nil {
-                    succeededIds.insert(item.local_id)
+                if let resp = try? await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloMarkUpsertResp.self, timeout: 10) {
+                    if cancelledIds.contains(item.local_id) {
+                        // 在途期间被用户删除：补发一次远端删除，防止幽灵数据残留
+                        _ = try? await MoloAPI.post("/v1/molo/marks/delete", json: ["mark_id": item.local_id], as: MoloSimpleResp.self, timeout: 10)
+                        cancelledIds.remove(item.local_id)
+                    } else if locationPersisted(item.location, resp: resp) {
+                        succeededIds.insert(item.local_id)
+                    }
                 }
             }
             if !succeededIds.isEmpty {
