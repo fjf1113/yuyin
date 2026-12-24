@@ -27,7 +27,7 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build
-      - name: Package Yuyin.ipa
+      - name: Package Molo.ipa
         working-directory: app/ios
         run: |
           mkdir -p build/Payload
@@ -35,6 +35,6 @@ jobs:
           (cd build && zip -qry Yuyin.ipa Payload)
       - uses: actions/upload-artifact@v4
         with:
-          name: Yuyin-ipa
+          name: Molo-ipa
           path: app/ios/build/Yuyin.ipa
           retention-days: 14
