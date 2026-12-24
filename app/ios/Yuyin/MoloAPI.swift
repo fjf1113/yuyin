@@ -370,6 +370,8 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
     let title: String
     let note: String
     let exclude_from_review: Bool
+    let rev: Int
+    let not_before_ms: Int
     var id: String { local_id }
 
     init(
@@ -381,7 +383,9 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
         location: String,
         title: String,
         note: String,
-        exclude_from_review: Bool
+        exclude_from_review: Bool,
+        rev: Int = 1,
+        not_before_ms: Int = 0
     ) {
         self.local_id = local_id
         self.date = date
@@ -392,6 +396,8 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
         self.title = title
         self.note = note
         self.exclude_from_review = exclude_from_review
+        self.rev = rev
+        self.not_before_ms = not_before_ms
     }
 
     init(from decoder: Decoder) throws {
@@ -405,9 +411,11 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
         title = try c.decode(String.self, forKey: .title)
         note = try c.decode(String.self, forKey: .note)
         exclude_from_review = try c.decode(Bool.self, forKey: .exclude_from_review)
+        rev = try c.decodeIfPresent(Int.self, forKey: .rev) ?? 1
+        not_before_ms = try c.decodeIfPresent(Int.self, forKey: .not_before_ms) ?? 0
     }
 
-    func toDisplayMark() -> MoloContextMark {
+    func toDisplayMark(source: String = "ios_pending") -> MoloContextMark {
         MoloContextMark(
             mark_id: local_id,
             date: date,
@@ -415,10 +423,10 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
             end_ms: end_ms,
             tag: tag,
             location: location.isEmpty ? nil : location,
-            title: title.isEmpty ? "（待同步）" : title,
+            title: title,
             note: note,
             exclude_from_review: exclude_from_review ? 1 : 0,
-            source: "ios_pending"
+            source: source
         )
     }
 }
@@ -427,15 +435,31 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
 final class MoloMarkQueue: ObservableObject {
     static let shared = MoloMarkQueue()
     @Published private(set) var pending: [PendingContextMark] = []
+    @Published private(set) var pendingDeletes: Set<String> = []
     @Published private(set) var flushing = false
+    /// 每次有上行/删除远端确认成功后自增，驱动今日/设备/总结视图刷新
+    @Published private(set) var syncNonce: Int = 0
 
     private let storeKey = "molo_pending_context_marks_v1"
-    private var cancelledIds = Set<String>()
+    private let deleteStoreKey = "molo_pending_mark_deletes_v1"
+
+    /// 刚同步成功的短暂内存镜像（12 秒自动过期），防止 flush 清除 pending 后、页面下次 GET 返回前的短暂闪烁，也不遮蔽网页端后续删除
+    private var recentlySynced: [String: (mark: MoloContextMark, atMs: Int)] = [:]
+    private var inFlightId: String? = nil
+    private var flushTask: Task<Void, Never>? = nil
+    private var wakeupTask: Task<Void, Never>? = nil
+    private var needsAnotherPass = false
+    private var revCounter: [String: Int] = [:]
 
     private init() {
         if let d = UserDefaults.standard.data(forKey: storeKey),
            let arr = try? JSONDecoder().decode([PendingContextMark].self, from: d) {
             pending = arr
+            for item in arr { revCounter[item.local_id] = max(revCounter[item.local_id] ?? 0, item.rev) }
+        }
+        if let d = UserDefaults.standard.data(forKey: deleteStoreKey),
+           let arr = try? JSONDecoder().decode([String].self, from: d) {
+            pendingDeletes = Set(arr)
         }
     }
 
@@ -443,6 +467,16 @@ final class MoloMarkQueue: ObservableObject {
         if let d = try? JSONEncoder().encode(pending) {
             UserDefaults.standard.set(d, forKey: storeKey)
         }
+        if let d = try? JSONEncoder().encode(Array(pendingDeletes)) {
+            UserDefaults.standard.set(d, forKey: deleteStoreKey)
+        }
+    }
+
+    private func nextRev(for id: String) -> Int {
+        let existing = pending.first(where: { $0.local_id == id })?.rev ?? 0
+        let v = max(revCounter[id] ?? 0, existing) + 1
+        revCounter[id] = v
+        return v
     }
 
     private func locationPersisted(_ expected: String, resp: MoloMarkUpsertResp) -> Bool {
@@ -453,18 +487,84 @@ final class MoloMarkQueue: ObservableObject {
     }
 
     func marks(for dateStr: String) -> [MoloContextMark] {
-        pending.filter { $0.date == dateStr }.map { $0.toDisplayMark() }
+        pending.filter { $0.date == dateStr && !pendingDeletes.contains($0.local_id) }.map { $0.toDisplayMark() }
     }
 
-    func removeLocal(_ localId: String) {
-        cancelledIds.insert(localId)
-        pending.removeAll { $0.local_id == localId }
+    /// 合并 M1 远端标记、刚同步镜像与手机本地队列：严格按 dateStr 过滤，待删项立即隐藏，本地编辑优先
+    func merged(server: [MoloContextMark], for dateStr: String) -> [MoloContextMark] {
+        var byId: [String: MoloContextMark] = [:]
+        for m in server where m.date == dateStr && !pendingDeletes.contains(m.mark_id) {
+            byId[m.mark_id] = m
+        }
+        let cutoff = nowMs() - 12_000
+        for entry in recentlySynced.values where entry.atMs >= cutoff && entry.mark.date == dateStr && !pendingDeletes.contains(entry.mark.mark_id) {
+            if byId[entry.mark.mark_id] == nil { byId[entry.mark.mark_id] = entry.mark }
+        }
+        for m in marks(for: dateStr) {
+            byId[m.mark_id] = m
+        }
+        return byId.values.sorted {
+            if $0.start_ms != $1.start_ms { return $0.start_ms < $1.start_ms }
+            return $0.mark_id < $1.mark_id
+        }
+    }
+
+    /// 极简无感一键打点：0ms 落盘本地，逐条保护 5 秒撤销窗口（严格长于 4.5s 撤销提示）后再静默上行
+    @discardableResult
+    func quickPinNow() -> PendingContextMark {
+        let now = Date()
+        let tMs = Int(now.timeIntervalSince1970 * 1000)
+        let stableId = "mk-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        let item = PendingContextMark(
+            local_id: stableId,
+            date: MoloMeta.dateKey(now),
+            start_ms: tMs,
+            end_ms: nil,
+            tag: "custom",
+            location: "",
+            title: "",
+            note: "",
+            exclude_from_review: false,
+            rev: nextRev(for: stableId),
+            not_before_ms: tMs + 5_000
+        )
+        pendingDeletes.remove(stableId)
+        recentlySynced.removeValue(forKey: stableId)
+        pending.append(item)
         save()
+        scheduleWakeupIfNeeded()
+        return item
     }
 
-    /// 优先直连 M1 提交（携带稳定 mark_id 幂等防重）；若当前在公司/断网或旧服务端未回显地点，原子写入本地队列，回家自动补发
+    /// 统一撤销/删除入口：持久化待删墓碑，无论本地待同步、在途上传还是已同步远端（含离线删除）均最终一致
+    @discardableResult
+    func deleteMark(id: String) async -> Bool {
+        let localItem = pending.first(where: { $0.local_id == id })
+        let notYetSent = (localItem != nil) && (inFlightId != id) && (recentlySynced[id] == nil) && ((localItem?.not_before_ms ?? 0) > nowMs())
+        pending.removeAll { $0.local_id == id }
+        recentlySynced.removeValue(forKey: id)
+        if notYetSent {
+            // 仍在保护窗口内且从未发往 M1：直接纯本地撤销即可
+            pendingDeletes.remove(id)
+            save()
+            return true
+        }
+        // 持久化待删墓碑：立即从 UI 消失；若当前离线，回家恢复连网时 flush 自动补删远端
+        pendingDeletes.insert(id)
+        save()
+        await flushAndWait()
+        return !pendingDeletes.contains(id)
+    }
+
+    @discardableResult
+    func deleteMark(_ mark: MoloContextMark) async -> Bool {
+        await deleteMark(id: mark.mark_id)
+    }
+
+    /// 新建或按 markId 原地编辑：先原子更新本地持久化队列并绑定递增 rev，再经由单写串行队列提交 M1
     @discardableResult
     func submit(
+        markId: String? = nil,
         date: String,
         startMs: Int,
         endMs: Int?,
@@ -474,81 +574,136 @@ final class MoloMarkQueue: ObservableObject {
         note: String,
         exclude: Bool
     ) async -> Bool {
-        let stableId = "mk-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-        var payload: [String: Any] = [
-            "mark_id": stableId,
-            "date": date,
-            "start_ms": startMs,
-            "tag": tag,
-            "location": location,
-            "title": title,
-            "note": note,
-            "exclude_from_review": exclude,
-            "source": "ios",
-        ]
-        if let e = endMs { payload["end_ms"] = e }
-        do {
-            let resp = try await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloMarkUpsertResp.self, timeout: 10)
-            if locationPersisted(location, resp: resp) {
-                return true
-            }
-            throw URLError(.cannotParseResponse)
-        } catch {
-            let item = PendingContextMark(
-                local_id: stableId,
-                date: date,
-                start_ms: startMs,
-                end_ms: endMs,
-                tag: tag,
-                location: location,
-                title: title,
-                note: note,
-                exclude_from_review: exclude
-            )
+        let stableId = markId ?? ("mk-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased())
+        let rev = nextRev(for: stableId)
+        let item = PendingContextMark(
+            local_id: stableId,
+            date: date,
+            start_ms: startMs,
+            end_ms: endMs,
+            tag: tag,
+            location: location,
+            title: title,
+            note: note,
+            exclude_from_review: exclude,
+            rev: rev,
+            not_before_ms: 0
+        )
+        pendingDeletes.remove(stableId)
+        recentlySynced.removeValue(forKey: stableId)
+        if let idx = pending.firstIndex(where: { $0.local_id == stableId }) {
+            pending[idx] = item
+        } else {
             pending.append(item)
-            save()
-            return false
         }
+        save()
+        await flushAndWait()
+        return !pending.contains(where: { $0.local_id == stableId })
     }
 
     func flush() {
-        guard !flushing, !pending.isEmpty else { return }
+        needsAnotherPass = true
+        if flushTask != nil { return }
+        startFlushLoop()
+    }
+
+    private func flushAndWait() async {
+        needsAnotherPass = true
+        if flushTask == nil { startFlushLoop() }
+        await flushTask?.value
+    }
+
+    private func startFlushLoop() {
         flushing = true
-        let snapshot = pending
-        Task {
-            defer { flushing = false }
-            var succeededIds = Set<String>()
-            for item in snapshot {
-                guard pending.contains(where: { $0.local_id == item.local_id }),
-                      !cancelledIds.contains(item.local_id) else {
-                    continue
-                }
-                var payload: [String: Any] = [
-                    "mark_id": item.local_id,
-                    "date": item.date,
-                    "start_ms": item.start_ms,
-                    "tag": item.tag,
-                    "location": item.location,
-                    "title": item.title,
-                    "note": item.note,
-                    "exclude_from_review": item.exclude_from_review,
-                    "source": "ios",
-                ]
-                if let e = item.end_ms { payload["end_ms"] = e }
-                if let resp = try? await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloMarkUpsertResp.self, timeout: 10) {
-                    if cancelledIds.contains(item.local_id) {
-                        // 在途期间被用户删除：补发一次远端删除，防止幽灵数据残留
-                        _ = try? await MoloAPI.post("/v1/molo/marks/delete", json: ["mark_id": item.local_id], as: MoloSimpleResp.self, timeout: 10)
-                        cancelledIds.remove(item.local_id)
-                    } else if locationPersisted(item.location, resp: resp) {
-                        succeededIds.insert(item.local_id)
-                    }
-                }
+        flushTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.flushing = false
+                self.flushTask = nil
+                self.scheduleWakeupIfNeeded()
             }
-            if !succeededIds.isEmpty {
-                pending.removeAll { succeededIds.contains($0.local_id) }
+            while self.needsAnotherPass {
+                self.needsAnotherPass = false
+                await self.runOnePass()
+            }
+        }
+    }
+
+    private func runOnePass() async {
+        // 1. 先串行清空持久化待删墓碑（远端确认 2xx 才清除，离线自动保留待下次重试）
+        let delIds = Array(pendingDeletes)
+        for id in delIds {
+            guard pendingDeletes.contains(id) else { continue }
+            inFlightId = id
+            let resp = try? await MoloAPI.post("/v1/molo/marks/delete", json: ["mark_id": id], as: MoloSimpleResp.self, timeout: 10)
+            inFlightId = nil
+            if resp != nil {
+                pendingDeletes.remove(id)
+                recentlySynced.removeValue(forKey: id)
                 save()
+                syncNonce += 1
             }
+        }
+
+        // 2. 再串行上行已到期的待同步标记（每次发送前读取最新快照与 rev，确保单 mark_id 严格有序且新编辑不被旧快照覆盖）
+        let candidateIds = pending.map(\.local_id)
+        for id in candidateIds {
+            guard !pendingDeletes.contains(id),
+                  let item = pending.first(where: { $0.local_id == id }) else {
+                continue
+            }
+            if item.not_before_ms > nowMs() { continue }
+            let sentRev = item.rev
+            var payload: [String: Any] = [
+                "mark_id": item.local_id,
+                "date": item.date,
+                "start_ms": item.start_ms,
+                "tag": item.tag,
+                "location": item.location,
+                "title": item.title,
+                "note": item.note,
+                "exclude_from_review": item.exclude_from_review,
+                "source": "ios",
+            ]
+            if let e = item.end_ms { payload["end_ms"] = e }
+
+            inFlightId = id
+            let resp = try? await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloMarkUpsertResp.self, timeout: 10)
+            inFlightId = nil
+
+            if pendingDeletes.contains(id) {
+                // 在途期间被用户删除：立刻再来一轮走阶段 1 删远端
+                needsAnotherPass = true
+                continue
+            }
+            guard let resp, locationPersisted(item.location, resp: resp) else { continue }
+
+            if let cur = pending.first(where: { $0.local_id == id }), cur.rev == sentRev {
+                let syncedMark = resp.mark ?? item.toDisplayMark(source: "ios")
+                recentlySynced[id] = (syncedMark, nowMs())
+                let pruneCutoff = nowMs() - 15_000
+                recentlySynced = recentlySynced.filter { $0.value.atMs >= pruneCutoff }
+                pending.removeAll { $0.local_id == id }
+                save()
+                syncNonce += 1
+            } else if pending.contains(where: { $0.local_id == id }) {
+                // 在途期间用户又编辑了更高版本：继续发最新 rev
+                needsAnotherPass = true
+            }
+        }
+    }
+
+    private func scheduleWakeupIfNeeded() {
+        wakeupTask?.cancel()
+        wakeupTask = nil
+        let now = nowMs()
+        let futureTimes = pending.filter { !pendingDeletes.contains($0.local_id) && $0.not_before_ms > now }.map(\.not_before_ms)
+        guard let earliest = futureTimes.min() else { return }
+        let waitMs = max(100, earliest - now + 80)
+        wakeupTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(waitMs) * 1_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flush()
         }
     }
 }

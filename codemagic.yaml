@@ -1,0 +1,37 @@
+workflows:
+  molo-unsigned-ipa:
+    name: Build Unsigned Molo IPA
+    max_build_duration: 20
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen & generate Xcode project
+        script: |
+          cd app/ios
+          brew install xcodegen
+          printf '%s\n' \
+            'YUYIN_TEAM =' \
+            'YUYIN_BUNDLE_ID = com.molo.yuyin' \
+            'YUYIN_URL =' \
+            'YUYIN_TOKEN =' \
+            'YUYIN_ENTITLEMENTS = Yuyin/Yuyin-NoHealth.entitlements' \
+            > Config.xcconfig
+          xcodegen generate
+      - name: Build unsigned iOS app
+        script: |
+          cd app/ios
+          rm -rf ~/Library/Caches/org.swift.swiftpm
+          xcodebuild -project Yuyin.xcodeproj -scheme Yuyin -configuration Debug \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build -clonedSourcePackagesDirPath build/SourcePackages \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package Molo.ipa
+        script: |
+          cd app/ios
+          mkdir -p build/Payload
+          cp -R build/Build/Products/Debug-iphoneos/Yuyin.app build/Payload/
+          (cd build && zip -qry Molo.ipa Payload)
+    artifacts:
+      - app/ios/build/Molo.ipa

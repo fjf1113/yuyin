@@ -10,7 +10,9 @@ struct RecordView: View {
     @State private var picking = Config.arg("-cal") != nil
     @State private var gap: GapItem?
     @State private var showMarkEditor = false
+    @State private var editingMark: MoloContextMark? = nil
     @State private var dayMarks: [MoloContextMark] = []
+    @State private var markToast: String? = nil
     @ObservedObject private var markQ = MoloMarkQueue.shared
     struct GapItem: Identifiable { let a: Int, b: Int; var id: Int { a } }
     @State private var lens: Lens = UserDefaults.standard.object(forKey: "todayFocusOnly") as? Bool == false ? .all : .focus
@@ -19,6 +21,7 @@ struct RecordView: View {
     var isToday: Bool { Calendar.current.isDateInToday(app.date) }
     var day: DayData? { app.day.flatMap { $0.date == app.dateKey ? $0 : nil } }
     var scenes: [DayScene] { day == nil ? [] : app.scenes }          // 在 AppModel 里算好的，不在这里每次重算
+    private var combinedMarks: [MoloContextMark] { markQ.merged(server: dayMarks, for: app.dateKey) }
 
     var body: some View {
         let _ = Config.arg("-perf") != nil ? Self._printChanges() : ()
@@ -26,13 +29,31 @@ struct RecordView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     header
-                    marksStrip
+                    if let t = markToast {
+                        Text(t).font(.system(size: 12.5, weight: .medium)).foregroundStyle(V5.amber)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(V5.amberSoft, in: RoundedRectangle(cornerRadius: 12))
+                    }
                     PendingBanner()
                     if let at = app.dayStale, day != nil { StaleBanner(at: at) { Task { await app.refresh() } } }
                     if let d = day, !scenes.isEmpty {
-                        TodayStream(day: d, scenes: scenes, isToday: isToday, lens: $lens, xray: xray, open: { a in path.append(a) },
-                                    fillGap: { a, b in gap = GapItem(a: a, b: b) })
+                        TodayStream(
+                            day: d, scenes: scenes, isToday: isToday, lens: $lens, xray: xray,
+                            marks: combinedMarks,
+                            open: { a in path.append(a) },
+                            fillGap: { a, b in gap = GapItem(a: a, b: b) },
+                            onTapMark: { mk in editingMark = mk },
+                            onDeleteMark: { mk in Task { await deleteMark(mk) } }
+                        )
                     } else {
+                        if !combinedMarks.isEmpty {
+                            MoloMarksOnlyTimeline(
+                                marks: combinedMarks,
+                                onTapMark: { mk in editingMark = mk },
+                                onDeleteMark: { mk in Task { await deleteMark(mk) } }
+                            )
+                        }
                         EmptyDay(loading: day == nil && app.dayError == nil, error: day == nil ? app.dayError : nil, isToday: isToday) { Task { await app.refresh() } }
                     }
                 }.padding(.horizontal, 18).padding(.bottom, 40)
@@ -48,6 +69,7 @@ struct RecordView: View {
         .sheet(isPresented: $picking) { MonthCalendarSheet(selected: app.date) { pick($0) }.presentationDetents([.fraction(0.64), .large]) }
         .sheet(item: $gap) { g in GapSheet(date: app.dateKey, a: g.a, b: g.b) { Task { await app.refresh() } }.presentationDetents([.medium, .large]) }
         .sheet(isPresented: $showMarkEditor) { MoloMarkEditorSheet(defaultDate: app.date) { Task { await loadDayMarks() } }.presentationDetents([.large]) }
+        .sheet(item: $editingMark) { mk in MoloMarkEditorSheet(editingMark: mk) { Task { await loadDayMarks() } }.presentationDetents([.large]) }
         .onAppear { openPending() }
         .onChange(of: app.openScene) { _, _ in openPending() }
         .onChange(of: scenes.count) { _, n in      // 截图用：-ep 4 打开第 5 段的详情
@@ -55,6 +77,7 @@ struct RecordView: View {
             openPending()
         }
         .onChange(of: xray) { _, on in UIImpactFeedbackGenerator(style: .light).impactOccurred(); _ = on }
+        .onChange(of: markQ.syncNonce) { _, _ in Task { await loadDayMarks() } }
     }
 
     /// 设备页点了曲线上的一段 / 标记：等这一天的场景到了就打开那一段
@@ -72,9 +95,9 @@ struct RecordView: View {
     }
     private var pill: String { L10n.date(app.date, zh: "M月d日", en: "MMMd") }
 
-    /// 顶栏只有三样：今天 · 日历胶囊 · ◎ X-Ray（长按「今天」1 秒切演示数据，录屏用）
+    /// 顶栏：今天 · 日历胶囊 · 轻量新增标记 · ◎ X-Ray（长按「今天」1 秒切演示数据，录屏用）
     private var header: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 8) {
             Text(title).font(.system(size: 30, weight: .bold)).foregroundStyle(V5.ink)
                 .onLongPressGesture(minimumDuration: 1.2) { app.demoDay.toggle(); app.day = nil; Task { await app.refresh() } }
             Button { picking = true } label: {
@@ -85,6 +108,13 @@ struct RecordView: View {
                 }.foregroundStyle(V5.ink).padding(.horizontal, 11).padding(.vertical, 6).porcelain(14)
             }.buttonStyle(.plain)
             Spacer()
+            Button { showMarkEditor = true } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(V5.accent)
+                    .frame(width: 30, height: 30)
+                    .background(V5.accentSoft, in: Circle())
+            }.buttonStyle(.plain)
             Button { withAnimation(.easeInOut(duration: 0.2)) { xray.toggle() } } label: {
                 Text(xray ? "◉ 透视" : "◎ X-Ray").font(.system(size: 12.5, weight: .bold)).foregroundStyle(xray ? .white : V5.xray)
                     .padding(.horizontal, 11).padding(.vertical, 6)
@@ -93,48 +123,38 @@ struct RecordView: View {
         }.padding(.top, 8)
     }
 
-    private var marksStrip: some View {
-        let combined = dayMarks + markQ.marks(for: app.dateKey)
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                Button { showMarkEditor = true } label: {
-                    Label("标记场景", systemImage: "plus.circle.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(V5.accent)
-                        .padding(.horizontal, 11).padding(.vertical, 6)
-                        .background(V5.accentSoft, in: Capsule())
-                }.buttonStyle(.plain)
-                ForEach(combined) { mk in
-                    HStack(spacing: 4) {
-                        Image(systemName: MoloMeta.tagIcon(mk.tag)).font(.system(size: 10.5))
-                        Text(mk.title.isEmpty ? MoloMeta.tagLabel(mk.tag) : mk.title).lineLimit(1)
-                        if let loc = mk.location, !loc.isEmpty {
-                            Text("· \(loc)").font(.system(size: 10.5)).opacity(0.8)
-                        }
-                        Text(clock(mk.start_ms)).font(.system(size: 10.5).monospacedDigit()).opacity(0.75)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(mk.isExcluded ? V5.amber : V5.ink)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(mk.isExcluded ? V5.amberSoft : V5.card, in: Capsule())
-                    .overlay(Capsule().strokeBorder(V5.border, lineWidth: 0.6))
-                }
-            }
+    private func deleteMark(_ mk: MoloContextMark) async {
+        let synced = await MoloMarkQueue.shared.deleteMark(mk)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        dayMarks.removeAll { $0.mark_id == mk.mark_id }
+        if synced {
+            markToast = nil
+            await loadDayMarks()
+        } else {
+            markToast = "已从列表移除，回家连 Wi-Fi 后会自动同步删除 M1 记录"
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            markToast = nil
         }
     }
 
     private func loadDayMarks() async {
-        if let resp = try? await MoloAPI.get("/v1/molo/marks?date=\(app.dateKey)", as: MoloMarksResp.self, timeout: 8),
+        let reqDate = app.dateKey
+        if dayMarks.contains(where: { $0.date != reqDate }) {
+            dayMarks = []
+        }
+        if let resp = try? await MoloAPI.get("/v1/molo/marks?date=\(reqDate)", as: MoloMarksResp.self, timeout: 8),
            let list = resp.marks {
+            guard app.dateKey == reqDate else { return }
             dayMarks = list
         } else {
+            guard app.dateKey == reqDate else { return }
             dayMarks = []
         }
     }
 
     func pick(_ d: Date) {
         guard !Calendar.current.isDate(d, inSameDayAs: app.date) else { return }
-        app.date = d; app.day = nil; path = []
+        app.date = d; app.day = nil; dayMarks = []; path = []
     }
 }
 

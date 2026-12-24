@@ -13,6 +13,7 @@ final class MoloReviewsVM: ObservableObject {
     @Published var playbooks: MoloPlaybookBuckets = MoloAPI.cached("/v1/molo/playbooks", as: MoloPlaybooksResp.self)?.playbooks
         ?? MoloPlaybookBuckets(work: [], social: [], relationship: [], relationship_inbox: [])
     @Published var periodicItems: [MoloPeriodicItem] = []
+    @Published var recordedDays: Set<String> = []
     @Published var jobs: [MoloJobItem] = []
     @Published var loading = false
     @Published var toast: String?
@@ -41,15 +42,20 @@ final class MoloReviewsVM: ObservableObject {
         async let rList = try? MoloAPI.get("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self, timeout: 12)
         async let rPb = try? MoloAPI.get("/v1/molo/playbooks", as: MoloPlaybooksResp.self, timeout: 12)
         async let rJobs = try? MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8)
-        let (l, p, j) = await (rList, rPb, rJobs)
+        async let rDays = try? Server.call("/v1/days")
+        let (l, p, j, dObj) = await (rList, rPb, rJobs, rDays)
+        if let daysMap = dObj?["days"] as? [String: [String: Any]] {
+            recordedDays = Set(daysMap.compactMap { (k, v) in
+                let rec = (v["recorded_ms"] as? Int) ?? 0
+                let sents = (v["sentences"] as? Int) ?? 0
+                return (rec > 0 || sents > 0) ? k : nil
+            })
+        }
         if let l {
             reviews = l.reviews ?? []
             quotas = l.quotas
             pendingInboxTotal = l.pending_inbox_total ?? 0
             errorMsg = nil
-            if selectDate == nil && !reviews.contains(where: { $0.date == selectedDate }), let first = reviews.first {
-                selectedDate = first.date
-            }
         } else {
             errorMsg = "暂未连上家里 M1 电脑，先显示上次缓存"
         }
@@ -154,18 +160,9 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func deleteMark(_ mark: MoloContextMark) async {
-        if mark.source == "ios_pending" {
-            MoloMarkQueue.shared.removeLocal(mark.mark_id)
-            toast = "已移除待同步标记"
-            return
-        }
-        do {
-            _ = try await MoloAPI.post("/v1/molo/marks/delete", json: ["mark_id": mark.mark_id], as: MoloSimpleResp.self)
-            toast = "已删除场景标记"
-            await loadDetail(for: selectedDate)
-        } catch {
-            toast = "删除失败：\(error.localizedDescription)"
-        }
+        let synced = await MoloMarkQueue.shared.deleteMark(mark)
+        toast = synced ? "已删除场景标记" : "已在本地移除，回家连 Wi-Fi 后自动同步删除"
+        await loadDetail(for: selectedDate)
     }
 
     func refreshJobs(periodicType: String = "weekly") async {
@@ -193,6 +190,8 @@ struct MoloReviewsView: View {
     @State private var playbookCat: String = "work"
 
     @State private var showMarkEditor = false
+    @State private var editingMark: MoloContextMark? = nil
+    @State private var showDatePicker = false
     @State private var editingCard: MoloPlaybookCard?
     @State private var showAskAI = false
 
@@ -226,6 +225,19 @@ struct MoloReviewsView: View {
             }
             .presentationDetents([.large])
         }
+        .sheet(item: $editingMark) { mk in
+            MoloMarkEditorSheet(editingMark: mk) {
+                Task { await vm.loadDetail(for: vm.selectedDate) }
+            }
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: $showDatePicker) {
+            MonthCalendarSheet(selected: MoloMeta.date(from: vm.selectedDate)) { picked in
+                showDatePicker = false
+                Task { await vm.loadDetail(for: MoloMeta.dateKey(picked)) }
+            }
+            .presentationDetents([.fraction(0.64), .large])
+        }
         .sheet(item: $editingCard) { card in
             MoloPlaybookEditSheet(card: card) { edits in
                 Task { await vm.playbookAction(card, action: "edit", edits: edits) }
@@ -245,6 +257,9 @@ struct MoloReviewsView: View {
             app.openReviewDate = nil
             topTab = 0; dailyType = 0
             Task { await vm.loadOverview(selectDate: d) }
+        }
+        .onChange(of: markQ.syncNonce) { _, _ in
+            Task { await vm.loadDetail(for: vm.selectedDate) }
         }
         .task {
             while !Task.isCancelled {
@@ -320,32 +335,70 @@ struct MoloReviewsView: View {
         }
     }
 
-    // MARK: 0. 每日复盘（日期条 + Type 一页切 Tab）
+    // MARK: 0. 每日复盘（近 3 天快捷胶囊 + 日历月视图 + 一键回到今天 + Type 一页切 Tab）
+
+    private var recentThreeDays: [(label: String, key: String)] {
+        let cal = Calendar.current
+        let now = Date()
+        let titles = ["今天", "昨天", "前天"]
+        return (0..<3).map { off in
+            let d = cal.date(byAdding: .day, value: -off, to: now) ?? now
+            return (titles[off], MoloMeta.dateKey(d))
+        }
+    }
 
     private var dailySection: some View {
-        let todayKey = MoloMeta.dateKey(Date())
-        let dateItems: [MoloReviewListItem] = vm.reviews.contains(where: { $0.date == todayKey })
-            ? vm.reviews
-            : [MoloReviewListItem(date: todayKey, work_status: nil, evening_status: nil, has_gemini: false, synced_todos: 0, candidate_todos: 0, pending_inbox: 0)] + vm.reviews
+        let recent = recentThreeDays
+        let isRecent = recent.contains { $0.key == vm.selectedDate }
+        let todayKey = recent[0].key
+        let hasDayRecord = vm.recordedDays.contains(vm.selectedDate) || vm.reviews.contains { $0.date == vm.selectedDate } || vm.detail?.stages != nil
         let todoCnt = vm.detail?.todos?.count ?? 0
-        let markCnt = vm.dayMarks.count + markQ.marks(for: vm.selectedDate).count
+        let markCnt = markQ.merged(server: vm.dayMarks, for: vm.selectedDate).count
 
         return VStack(alignment: .leading, spacing: 12) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(dateItems) { item in
-                        let sel = item.date == vm.selectedDate
-                        Button {
-                            Task { await vm.loadDetail(for: item.date) }
-                        } label: {
-                            Text(String(item.date.suffix(5)) + (item.has_gemini == true ? " ✦" : ""))
-                                .font(.system(size: 13, weight: sel ? .bold : .medium).monospacedDigit())
-                                .foregroundStyle(sel ? .white : V5.ink)
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(sel ? V5.accent : V5.card, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
+            HStack(spacing: 8) {
+                ForEach(recent, id: \.key) { item in
+                    let sel = item.key == vm.selectedDate
+                    let hasGem = vm.reviews.first(where: { $0.date == item.key })?.has_gemini == true
+                    Button {
+                        Task { await vm.loadDetail(for: item.key) }
+                    } label: {
+                        Text(item.label + (hasGem ? " ✦" : ""))
+                            .font(.system(size: 13, weight: sel ? .bold : .medium))
+                            .foregroundStyle(sel ? .white : V5.ink)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(sel ? V5.accent : V5.card, in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                }
+
+                Button { showDatePicker = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "calendar").font(.system(size: 12, weight: .semibold))
+                        if !isRecent {
+                            Text(String(vm.selectedDate.suffix(5)))
+                                .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                        }
+                    }
+                    .foregroundStyle(isRecent ? V5.ink : .white)
+                    .padding(.horizontal, 11).padding(.vertical, 6)
+                    .background(isRecent ? V5.card : V5.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+
+                if !isRecent {
+                    Button {
+                        Task { await vm.loadDetail(for: todayKey) }
+                    } label: {
+                        Text("回到今天")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(V5.accent)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(V5.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -362,6 +415,7 @@ struct MoloReviewsView: View {
                     title: "今日工作复盘",
                     stageKey: "work_base",
                     isWork: true,
+                    hasDayRecord: hasDayRecord,
                     stage: vm.detail?.stages?["work_base"],
                     modelTab: $modelTab,
                     onRerun: { Task { await vm.rerun(date: vm.selectedDate, stage: "work_base") } }
@@ -371,6 +425,7 @@ struct MoloReviewsView: View {
                     title: "今日生活复盘 & 晚间补充",
                     stageKey: "evening_base",
                     isWork: false,
+                    hasDayRecord: hasDayRecord,
                     stage: vm.detail?.stages?["evening_base"],
                     modelTab: $modelTab,
                     onRerun: { Task { await vm.rerun(date: vm.selectedDate, stage: "evening_base") } }
@@ -404,7 +459,7 @@ struct MoloReviewsView: View {
     }
 
     private var marksCard: some View {
-        let allMarks = vm.dayMarks + markQ.marks(for: vm.selectedDate)
+        let allMarks = markQ.merged(server: vm.dayMarks, for: vm.selectedDate)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("\(vm.selectedDate) 场景标记").font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
@@ -416,36 +471,44 @@ struct MoloReviewsView: View {
                 }.buttonStyle(.plain)
             }
             if allMarks.isEmpty {
-                Text("暂无场景标记。添加会议主题或娱乐过滤后，点下方按钮即可结合背景重跑复盘。")
+                Text("暂无场景标记。可在「设备」页一键打点，或点右上角新增会议/娱乐背景，再重跑复盘。")
                     .font(.system(size: 13)).foregroundStyle(V5.sub).padding(.vertical, 14)
             } else {
                 ForEach(allMarks) { mk in
                     HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: MoloMeta.tagIcon(mk.tag)).foregroundStyle(mk.isExcluded ? V5.amber : V5.accent)
-                            .frame(width: 24, height: 24)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(MoloMeta.tagLabel(mk.tag)).font(.system(size: 12, weight: .semibold))
+                        Button { editingMark = mk } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: mk.title.isEmpty ? "mappin.and.ellipse" : MoloMeta.tagIcon(mk.tag))
                                     .foregroundStyle(mk.isExcluded ? V5.amber : V5.accent)
-                                Text(mk.end_ms != nil ? "\(clock(mk.start_ms))–\(clock(mk.end_ms!))" : clock(mk.start_ms))
-                                    .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
-                                if let loc = mk.location, !loc.isEmpty {
-                                    Text("· \(loc)").font(.system(size: 11.5)).foregroundStyle(V5.sub)
+                                    .frame(width: 24, height: 24)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(mk.title.isEmpty && mk.tag == "custom" ? "快捷打点" : MoloMeta.tagLabel(mk.tag))
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(mk.isExcluded ? V5.amber : V5.accent)
+                                        Text(mk.end_ms != nil ? "\(clock(mk.start_ms))–\(clock(mk.end_ms!))" : clock(mk.start_ms))
+                                            .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
+                                        if let loc = mk.location, !loc.isEmpty {
+                                            Text("· \(loc)").font(.system(size: 11.5)).foregroundStyle(V5.sub)
+                                        }
+                                        if mk.source == "ios_pending" {
+                                            Text("待同步").font(.system(size: 10.5, weight: .bold)).foregroundStyle(V5.amber)
+                                        }
+                                    }
+                                    Text(mk.title.isEmpty ? "待补充主题 · 点此编辑" : mk.title)
+                                        .font(.system(size: 14.5, weight: mk.title.isEmpty ? .medium : .semibold))
+                                        .foregroundStyle(mk.title.isEmpty ? V5.accent : V5.ink)
+                                    if !mk.note.isEmpty {
+                                        Text(mk.note).font(.system(size: 12.5)).foregroundStyle(V5.sub)
+                                    }
                                 }
-                                if mk.source == "ios_pending" {
-                                    Text("待同步").font(.system(size: 10.5, weight: .bold)).foregroundStyle(V5.amber)
-                                }
+                                Spacer(minLength: 0)
                             }
-                            if !mk.title.isEmpty {
-                                Text(mk.title).font(.system(size: 14.5, weight: .semibold)).foregroundStyle(V5.ink)
-                            }
-                            if !mk.note.isEmpty {
-                                Text(mk.note).font(.system(size: 12.5)).foregroundStyle(V5.sub)
-                            }
-                        }
-                        Spacer()
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
                         Button(role: .destructive) { Task { await vm.deleteMark(mk) } } label: {
                             Image(systemName: "trash").font(.system(size: 13)).foregroundStyle(V5.sub)
+                                .frame(width: 28, height: 28)
                         }.buttonStyle(.plain)
                     }
                     .padding(.vertical, 6)
@@ -569,6 +632,7 @@ struct MoloStageCardView: View {
     let title: String
     let stageKey: String
     let isWork: Bool
+    let hasDayRecord: Bool
     let stage: MoloStageRun?
     @Binding var modelTab: Int
     var onRerun: () -> Void
@@ -596,7 +660,9 @@ struct MoloStageCardView: View {
     private var contentBody: some View {
         let st = stage?.status ?? "pending"
         if st == "pending" {
-            Text("尚未生成（等待音频转写定稿，或点击右上角立即手动补跑）")
+            Text(hasDayRecord
+                 ? "已有当天记录，该阶段复盘尚未生成（等待音频转写定稿，或点击右上角立即补跑）"
+                 : "当天暂无录音或尚未同步到 M1（回家连 Wi-Fi 上传后自动生成，也可点右上角手动尝试）")
                 .font(.system(size: 13.5)).foregroundStyle(V5.sub)
         } else if st == "empty" {
             Text("该时段无有效对话记录").font(.system(size: 13.5)).foregroundStyle(V5.sub)

@@ -1,8 +1,9 @@
 import SwiftUI
 
-// MARK: - 场景标记编辑弹窗（支持今天/近几天任意时间段、在线直发 & 离线排队）
+// MARK: - 场景标记编辑弹窗（支持新建、原地编辑快捷打点/已有标记、在线直发 & 离线排队、一键删除）
 
 struct MoloMarkEditorSheet: View {
+    var editingMark: MoloContextMark? = nil
     var defaultDate: Date = Date()
     var defaultStart: Date? = nil
     var defaultEnd: Date? = nil
@@ -10,35 +11,74 @@ struct MoloMarkEditorSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedDate: Date
-    @State private var tag: String = "meeting"
-    @State private var locationText: String = ""
+    @State private var tag: String
+    @State private var locationText: String
     @State private var startTime: Date
     @State private var endTime: Date
-    @State private var useRange: Bool = true
-    @State private var title: String = ""
-    @State private var note: String = ""
-    @State private var excludeFromReview: Bool = false
+    @State private var useRange: Bool
+    @State private var title: String
+    @State private var note: String
+    @State private var excludeFromReview: Bool
     @State private var saving: Bool = false
+    @State private var deleting: Bool = false
     @State private var notice: String?
 
-    init(defaultDate: Date = Date(), defaultStart: Date? = nil, defaultEnd: Date? = nil, onSaved: @escaping () -> Void = {}) {
+    init(
+        editingMark: MoloContextMark? = nil,
+        defaultDate: Date = Date(),
+        defaultStart: Date? = nil,
+        defaultEnd: Date? = nil,
+        onSaved: @escaping () -> Void = {}
+    ) {
+        self.editingMark = editingMark
         self.defaultDate = defaultDate
         self.defaultStart = defaultStart
         self.defaultEnd = defaultEnd
         self.onSaved = onSaved
-        let now = Date()
+
         let cal = Calendar.current
-        let dayStart = cal.startOfDay(for: now)
-        let back45 = cal.date(byAdding: .minute, value: -45, to: now) ?? now
-        let safeStart = max(dayStart, back45)
-        _selectedDate = State(initialValue: defaultDate)
-        _startTime = State(initialValue: defaultStart ?? safeStart)
-        _endTime = State(initialValue: defaultEnd ?? now)
+        if let mk = editingMark {
+            let baseDate = MoloMeta.date(from: mk.date)
+            let sDate = Date(timeIntervalSince1970: Double(mk.start_ms) / 1000.0)
+            let dayEnd = cal.date(bySettingHour: 23, minute: 59, second: 0, of: baseDate) ?? sDate
+            let fallbackEnd = min(dayEnd, cal.date(byAdding: .minute, value: 45, to: sDate) ?? sDate)
+            let eDate = mk.end_ms.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? fallbackEnd
+            _selectedDate = State(initialValue: baseDate)
+            _tag = State(initialValue: mk.tag)
+            _locationText = State(initialValue: mk.location ?? "")
+            _startTime = State(initialValue: sDate)
+            _endTime = State(initialValue: eDate)
+            _useRange = State(initialValue: mk.end_ms != nil)
+            _title = State(initialValue: mk.title)
+            _note = State(initialValue: mk.note)
+            _excludeFromReview = State(initialValue: mk.isExcluded)
+        } else {
+            let now = Date()
+            let dayStart = cal.startOfDay(for: now)
+            let back45 = cal.date(byAdding: .minute, value: -45, to: now) ?? now
+            let safeStart = max(dayStart, back45)
+            _selectedDate = State(initialValue: defaultDate)
+            _tag = State(initialValue: "meeting")
+            _locationText = State(initialValue: "")
+            _startTime = State(initialValue: defaultStart ?? safeStart)
+            _endTime = State(initialValue: defaultEnd ?? now)
+            _useRange = State(initialValue: true)
+            _title = State(initialValue: "")
+            _note = State(initialValue: "")
+            _excludeFromReview = State(initialValue: false)
+        }
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                if let mk = editingMark, mk.title.isEmpty && mk.end_ms == nil {
+                    Section {
+                        Label("这是快捷打点，补全主题、地点或开启结束时间，AI 复盘会按此精准切题。", systemImage: "mappin.and.ellipse")
+                            .font(.footnote)
+                            .foregroundStyle(V5.accent)
+                    }
+                }
                 Section("场景类型与日期") {
                     DatePicker("日期", selection: $selectedDate, in: ...Date(), displayedComponents: .date)
                     Picker("场景标签", selection: $tag) {
@@ -72,14 +112,14 @@ struct MoloMarkEditorSheet: View {
                 }
                 Section("时间范围") {
                     Toggle("标注起止时间段", isOn: $useRange)
-                    DatePicker(useRange ? "开始时间" : "标记时刻", selection: $startTime, displayedComponents: .hourAndMinute)
+                    DatePicker(useRange ? "开始时间" : "打点时刻", selection: $startTime, displayedComponents: .hourAndMinute)
                     if useRange {
                         DatePicker("结束时间", selection: $endTime, displayedComponents: .hourAndMinute)
                     }
                 }
                 Section("主题与上下文（AI 复盘最高优先级依据）") {
-                    TextField("主题（如：电热合金数据平台评审会）", text: $title)
-                    TextField("补充背景：参会人、结论或重点关注点…", text: $note, axis: .vertical)
+                    TextField("主题（如：电热合金数据平台评审会 / 和张总沟通）", text: $title)
+                    TextField("补充背景：参会人、谈话要点或结论…", text: $note, axis: .vertical)
                         .lineLimit(3...6)
                     Toggle("复盘时忽略此段（省 Token，适合刷视频/娱乐）", isOn: $excludeFromReview)
                 }
@@ -88,8 +128,20 @@ struct MoloMarkEditorSheet: View {
                         Text(msg).font(.footnote).foregroundStyle(.orange)
                     }
                 }
+                if let mk = editingMark {
+                    Section {
+                        Button(role: .destructive) { deleteExisting(mk) } label: {
+                            HStack {
+                                Spacer()
+                                Label(deleting ? "删除中…" : "删除这条标记", systemImage: "trash")
+                                Spacer()
+                            }
+                        }
+                        .disabled(deleting || saving)
+                    }
+                }
             }
-            .navigationTitle("标记场景上下文")
+            .navigationTitle(editingMark == nil ? "标记场景上下文" : "编辑场景标记")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -97,22 +149,41 @@ struct MoloMarkEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saving ? "保存中…" : "保存") { save() }
-                        .disabled(saving)
+                        .disabled(saving || deleting)
                         .fontWeight(.semibold)
                 }
             }
         }
     }
 
+    private func hmPair(_ d: Date) -> (Int, Int) {
+        let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+        return (c.hour ?? 0, c.minute ?? 0)
+    }
+
     private func save() {
         saving = true
         let dateStr = MoloMeta.dateKey(selectedDate)
-        let sMs = MoloMeta.combineDate(dateStr, time: startTime)
-        let rawEMs = useRange ? MoloMeta.combineDate(dateStr, time: endTime) : nil
+        let sMs: Int = {
+            if let mk = editingMark, mk.date == dateStr {
+                let orig = Date(timeIntervalSince1970: Double(mk.start_ms) / 1000.0)
+                if hmPair(orig) == hmPair(startTime) { return mk.start_ms }
+            }
+            return MoloMeta.combineDate(dateStr, time: startTime)
+        }()
+        let rawEMs: Int? = {
+            guard useRange else { return nil }
+            if let mk = editingMark, let origE = mk.end_ms, mk.date == dateStr {
+                let orig = Date(timeIntervalSince1970: Double(origE) / 1000.0)
+                if hmPair(orig) == hmPair(endTime) { return origE }
+            }
+            return MoloMeta.combineDate(dateStr, time: endTime)
+        }()
         let finalS = rawEMs.map { min(sMs, $0) } ?? sMs
         let finalE = rawEMs.map { max(sMs, $0) }
         Task {
             let synced = await MoloMarkQueue.shared.submit(
+                markId: editingMark?.mark_id,
                 date: dateStr,
                 startMs: finalS,
                 endMs: finalE,
@@ -127,10 +198,27 @@ struct MoloMarkEditorSheet: View {
             if !synced {
                 notice = "当前未连上家里电脑，已暂存手机离线队列，回家连 Wi-Fi 自动同步。"
                 onSaved()
-                try? await Task.sleep(nanoseconds: 900_000_000)
+                try? await Task.sleep(nanoseconds: 850_000_000)
                 dismiss()
             } else {
                 onSaved()
+                dismiss()
+            }
+        }
+    }
+
+    private func deleteExisting(_ mk: MoloContextMark) {
+        deleting = true
+        Task {
+            let synced = await MoloMarkQueue.shared.deleteMark(mk)
+            deleting = false
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onSaved()
+            if synced {
+                dismiss()
+            } else {
+                notice = "已在本地移除，回家连 Wi-Fi 后会自动同步删除 M1 记录。"
+                try? await Task.sleep(nanoseconds: 850_000_000)
                 dismiss()
             }
         }

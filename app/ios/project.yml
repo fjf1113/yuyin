@@ -28,8 +28,8 @@ targets:
       path: Yuyin/Info.plist
       properties:
         CFBundleDisplayName: Molo
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "100"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "101"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)

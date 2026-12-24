@@ -7,14 +7,23 @@ import SwiftUI
 
 enum Lens: String, CaseIterable { case focus, stress, spark, all }
 
-/// 时间流里的一项
+/// 时间流里的一项（语音段 / 空白缺口 / 用户快捷打点与场景标记）
 enum StreamItem: Identifiable {
     case scene(DayScene, minor: Bool)
     case gap(Int, Int, String?)
-    var id: Int {
+    case mark(MoloContextMark)
+    var id: String {
+        switch self {
+        case .scene(let s, _): return "s_\(s.a)"
+        case .gap(let a, _, _): return "g_\(a)"
+        case .mark(let m): return "m_\(m.mark_id)"
+        }
+    }
+    var sortMs: Int {
         switch self {
         case .scene(let s, _): return s.a
-        case .gap(let a, _, _): return -a
+        case .gap(let a, _, _): return a
+        case .mark(let m): return m.start_ms
         }
     }
 }
@@ -48,8 +57,11 @@ struct TodayStream: View {
     let isToday: Bool
     @Binding var lens: Lens
     var xray: Bool
+    var marks: [MoloContextMark] = []
     var open: (Int) -> Void
     var fillGap: (Int, Int) -> Void
+    var onTapMark: (MoloContextMark) -> Void = { _ in }
+    var onDeleteMark: (MoloContextMark) -> Void = { _ in }
 
     private var items: [StreamItem] {
         let rows = DayRows.build(scenes, wake: day.lanes?.wake, now: nowMs(), isToday: isToday)
@@ -64,6 +76,10 @@ struct TodayStream: View {
                 out.append(.gap(a, b, why))
             }
         }
+        if !marks.isEmpty {
+            out += marks.map { .mark($0) }
+            out.sort { $0.sortMs < $1.sortMs }
+        }
         return out
     }
     /// v5 的「折叠」：路上或不到 15 分钟、又没说几句、没有复盘和灵感的段
@@ -72,6 +88,7 @@ struct TodayStream: View {
     }
     private func keep(_ it: StreamItem) -> Bool {
         switch (lens, it) {
+        case (_, .mark): return true
         case (.all, _): return true
         case (.focus, .scene(_, let minor)): return !minor
         case (.focus, .gap): return true
@@ -152,12 +169,17 @@ struct TodayStream: View {
                 switch it {
                 case .scene(let s, let minor): minor ? AnyView(minorRow(s)) : AnyView(card(s))
                 case .gap(let a, let b, let why): AnyView(gapCard(a, b, why))
+                case .mark(let m): AnyView(MoloTimelineMarkRow(mark: m, onTap: { onTapMark(m) }, onDelete: { onDeleteMark(m) }))
                 }
             }.padding(.bottom, 10)
         }
     }
     private func dotColor(_ it: StreamItem) -> Color {
-        switch it { case .scene(let s, let minor): return minor ? V5.faint : s.railColor; case .gap: return V5.faint.opacity(0.5) }
+        switch it {
+        case .scene(let s, let minor): return minor ? V5.faint : s.railColor
+        case .gap: return V5.faint.opacity(0.5)
+        case .mark(let m): return m.isExcluded ? V5.amber : V5.accent
+        }
     }
 
     private func minorRow(_ s: DayScene) -> some View {
@@ -265,6 +287,132 @@ struct MonthCalendarSheet: View {
     let onPick: (Date) -> Void
     var body: some View {
         CalendarSheet(selected: selected, onPick: onPick).background(V5Background())
+    }
+}
+
+/// 时间轴内联标记卡（点开可补全主题/起止时间/地点，右侧垃圾桶与长按均支持一键删除）
+struct MoloTimelineMarkRow: View {
+    let mark: MoloContextMark
+    let onTap: () -> Void
+    let onDelete: () -> Void
+
+    private var timeLabel: String {
+        if let e = mark.end_ms, e > mark.start_ms {
+            return "\(clock(mark.start_ms)) – \(clock(e))"
+        }
+        return clock(mark.start_ms)
+    }
+
+    private var isQuickPin: Bool {
+        mark.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Button(action: onTap) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: isQuickPin ? "mappin.and.ellipse" : MoloMeta.tagIcon(mark.tag))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(mark.isExcluded ? V5.amber : V5.accent)
+                        Text(timeLabel)
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(mark.isExcluded ? V5.amber : V5.accent)
+                        Text(isQuickPin && mark.tag == "custom" ? "快捷打点" : MoloMeta.tagLabel(mark.tag))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(mark.isExcluded ? V5.amber : V5.sub)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(mark.isExcluded ? V5.amberSoft : V5.cardSoft, in: Capsule())
+                        if let loc = mark.location, !loc.isEmpty {
+                            Text("· \(loc)").font(.system(size: 11.5)).foregroundStyle(V5.sub).lineLimit(1)
+                        }
+                        if mark.source == "ios_pending" {
+                            Text("待同步")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(V5.amber)
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                .background(V5.amberSoft, in: Capsule())
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    if isQuickPin {
+                        Text("待补充主题与时间段 · 点此编辑")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(V5.accent)
+                    } else {
+                        Text(mark.title)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(V5.ink)
+                            .multilineTextAlignment(.leading)
+                    }
+                    if !mark.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(mark.note)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(V5.sub)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(role: .destructive, action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 13))
+                    .foregroundStyle(V5.faint)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 13).padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .porcelain(16, fill: mark.isExcluded ? V5.amberSoft.opacity(0.45) : V5.card, stroke: (mark.isExcluded ? V5.amber : V5.accent).opacity(0.32))
+        .contextMenu {
+            Button { onTap() } label: { Label("编辑标记", systemImage: "pencil") }
+            Button(role: .destructive) { onDelete() } label: { Label("删除标记", systemImage: "trash") }
+        }
+    }
+}
+
+/// 白天尚未同步音频时，也在「今日」里用同一套左侧竖直时间轴展示已打的点
+struct MoloMarksOnlyTimeline: View {
+    let marks: [MoloContextMark]
+    let onTapMark: (MoloContextMark) -> Void
+    let onDeleteMark: (MoloContextMark) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("今日打点与标记 · \(marks.count) 条")
+                Spacer()
+                Text("点击补全 · 点垃圾桶删除")
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(V5.faint)
+            VStack(spacing: 0) {
+                ForEach(Array(marks.enumerated()), id: \.element.mark_id) { i, mk in
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(spacing: 0) {
+                            Circle()
+                                .fill(mk.isExcluded ? V5.amber : V5.accent)
+                                .frame(width: 9, height: 9)
+                                .overlay(Circle().strokeBorder(V5.bg, lineWidth: 2))
+                                .shadow(color: (mk.isExcluded ? V5.amber : V5.accent).opacity(0.4), radius: 3)
+                                .padding(.top, 16)
+                            if i != marks.count - 1 {
+                                Rectangle().fill(V5.border).frame(width: 1.5).frame(maxHeight: .infinity)
+                            }
+                        }
+                        .frame(width: 12)
+                        MoloTimelineMarkRow(mark: mk, onTap: { onTapMark(mk) }, onDelete: { onDeleteMark(mk) })
+                            .padding(.bottom, 10)
+                    }
+                }
+            }
+        }
     }
 }
 

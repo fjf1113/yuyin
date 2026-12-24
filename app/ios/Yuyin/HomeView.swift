@@ -18,7 +18,9 @@ struct HomeView: View {
     @State private var showRhythm = Config.argText("-open") == "rhythm"
     @State private var showMarks = false
     @State private var showMarkEditor = false
-    @State private var todayMarksCount = 0
+    @State private var todayServerMarks: [MoloContextMark] = []
+    @State private var quickPinToast: (id: String, timeText: String)? = nil
+    @State private var toastTask: Task<Void, Never>? = nil
     @State private var markPulse = false
     @State private var breathe = false
     @ObservedObject private var markQ = MoloMarkQueue.shared
@@ -64,6 +66,7 @@ struct HomeView: View {
         .task { while !Task.isCancelled { if app.tab == 0 { await rhythm.load() }; try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         .onAppear { breathe = app.tab == 0 }
         .onChange(of: app.tab) { _, t in breathe = t == 0 }
+        .onChange(of: markQ.syncNonce) { _, _ in Task { await refreshTodayMarksCount() } }
     }
 
     // MARK: 上半：穹顶柔光（替代原来的白丝带）
@@ -209,10 +212,34 @@ struct HomeView: View {
         }.frame(width: w, alignment: .leading).animation(.easeOut(duration: 0.35), value: r.bar)
     }
 
-    // MARK: 下半：场景标记 + 设备中心（已移除旧版今日概览卡片，把空间留给 3D 吊坠与高频操作）
+    // MARK: 下半：一键打点 + 设备中心（已移除旧版今日概览卡片，把空间留给 3D 吊坠与高频操作）
     private var deck: some View {
         let perm = dog.problems.first { $0.id == "perm" }
         return VStack(alignment: .leading, spacing: 11) {
+            if let tip = quickPinToast {
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) { quickPinToast = nil }
+                        app.date = Date()
+                        app.tab = 1
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "mappin.circle.fill").font(.system(size: 14)).foregroundStyle(V5.accent)
+                            Text("已打点 \(tip.timeText) · 去今日补充 ›")
+                                .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(V5.ink).lineLimit(1)
+                        }
+                    }.buttonStyle(.plain)
+                    Spacer(minLength: 4)
+                    Button("撤销") { undoQuickPin(tip.id) }
+                        .font(.system(size: 12, weight: .bold)).foregroundStyle(V5.red)
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(V5.redSoft, in: Capsule())
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .porcelain(16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             if let o = perm {
                 Button { showCenter = true } label: {
                     HStack(spacing: 6) { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)); Text(o.title).lineLimit(1); Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)) }
@@ -226,32 +253,64 @@ struct HomeView: View {
 
     private var markCard: some View {
         let pendingN = markQ.pending.count
-        let totalN = todayMarksCount + markQ.marks(for: MoloMeta.dateKey(Date())).count
-        return Button { showMarkEditor = true } label: {
+        let totalN = markQ.merged(server: todayServerMarks, for: MoloMeta.dateKey(Date())).count
+        return Button { quickPin() } label: {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top) {
-                    Image(systemName: "bookmark.fill").font(.system(size: 16, weight: .semibold))
+                    Image(systemName: "mappin.and.ellipse").font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(markPulse ? .white : V5.accent).frame(width: 36, height: 36)
                         .background(markPulse ? V5.accent : V5.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .scaleEffect(markPulse ? 1.12 : 1)
+                        .scaleEffect(markPulse ? 1.14 : 1)
                     Spacer()
-                    Button { app.openReviewDate = MoloMeta.dateKey(Date()); app.tab = 2 } label: {
+                    Button { app.date = Date(); app.tab = 1 } label: {
                         Text(pendingN > 0 ? "待传 \(pendingN) ›" : "\(totalN) 个 ›").font(.system(size: 11, weight: .semibold)).foregroundStyle(pendingN > 0 ? V5.amber : V5.sub)
                             .padding(.horizontal, 8).padding(.vertical, 3).background(pendingN > 0 ? V5.amberSoft : V5.cardSoft, in: Capsule())
                     }.buttonStyle(.plain)
                 }
                 Spacer(minLength: 6)
-                Text("场景标记").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(V5.ink)
-                Text(pendingN > 0 ? "离线已存 \(pendingN) 条 · 回家同步" : "标开会/娱乐 · 补上下文").font(.system(size: 12)).foregroundStyle(V5.sub).lineLimit(1).padding(.top, 2)
+                Text("一键打点").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(V5.ink)
+                Text(pendingN > 0 ? "离线已存 \(pendingN) 条 · 去今日编辑" : "点一下记此刻 · 去今日补全").font(.system(size: 12)).foregroundStyle(V5.sub).lineLimit(1).padding(.top, 2)
             }.padding(.horizontal, 15).padding(.vertical, 13).frame(maxWidth: .infinity, minHeight: 108, maxHeight: 108, alignment: .leading)
             .porcelain(22)
         }.buttonStyle(PressStyle())
     }
 
+    private func quickPin() {
+        let pin = MoloMarkQueue.shared.quickPinNow()
+        let hm = clock(pin.start_ms)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(.spring(duration: 0.22)) {
+            markPulse = true
+            quickPinToast = (id: pin.local_id, timeText: hm)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            withAnimation(.easeOut(duration: 0.25)) { markPulse = false }
+        }
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                if quickPinToast?.id == pin.local_id { quickPinToast = nil }
+            }
+            await refreshTodayMarksCount()
+        }
+    }
+
+    private func undoQuickPin(_ id: String) {
+        toastTask?.cancel()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeOut(duration: 0.2)) { quickPinToast = nil }
+        Task {
+            _ = await MoloMarkQueue.shared.deleteMark(id: id)
+            await refreshTodayMarksCount()
+        }
+    }
+
     private func refreshTodayMarksCount() async {
         let d = MoloMeta.dateKey(Date())
         if let r = try? await MoloAPI.get("/v1/molo/marks?date=\(d)", as: MoloMarksResp.self, timeout: 6) {
-            todayMarksCount = (r.marks ?? []).count
+            todayServerMarks = r.marks ?? []
         }
     }
 
