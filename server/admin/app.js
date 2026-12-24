@@ -1367,6 +1367,7 @@
 
     const renderMarksPanel = () => {
       const tagSel = h('select', { class: 'molo-inp' }, MARK_TAGS.map(([k, lbl]) => h('option', { value: k }, lbl)));
+      const locInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '地点（如：办公室 / 会议室 / 家里）' });
       const startInp = h('input', { class: 'molo-inp', type: 'time', value: '09:30' });
       const endInp = h('input', { class: 'molo-inp', type: 'time', value: '11:00' });
       const titleInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '场景/会议主题（如：电热合金数据平台评审会）' });
@@ -1384,6 +1385,7 @@
               start_ms: msFromDateHHMM(reviewSelectedDate, startInp.value),
               end_ms: endInp.value ? msFromDateHHMM(reviewSelectedDate, endInp.value) : null,
               tag: tagSel.value,
+              location: locInp.value.trim(),
               title: titleInp.value.trim(),
               note: noteInp.value.trim(),
               exclude_from_review: exclChk.checked,
@@ -1404,6 +1406,7 @@
           h('div', { class: 'molo-stage-hd' }, h('h3', {}, `为 ${reviewSelectedDate} 添加场景 / 会议上下文`), rerunDayBtn),
           h('div', { class: 'molo-form-grid' },
             h('label', {}, '类型', tagSel),
+            h('label', {}, '地点（选填）', locInp),
             h('label', {}, '开始时间', startInp),
             h('label', {}, '结束时间', endInp)),
           h('div', { class: 'molo-form-row' }, titleInp),
@@ -1429,7 +1432,7 @@
                   h('div', { class: 'molo-todo-main' },
                     h('div', { class: 'molo-todo-top' },
                       h('span', { class: 'molo-pill ' + (m.exclude_from_review ? 'warn' : 'good') }, MARK_TAG_MAP[m.tag] || m.tag),
-                      h('span', { class: 'muted' }, `${span}${m.exclude_from_review ? ' · 复盘自动忽略' : ''}`)),
+                      h('span', { class: 'muted' }, `${span}${m.location ? ' · ' + m.location : ''}${m.exclude_from_review ? ' · 复盘自动忽略' : ''}`)),
                     h('div', { class: 'molo-todo-title' }, m.title || '（无标题）'),
                     m.note ? h('div', { class: 'muted molo-quote' }, m.note) : null),
                   h('div', { class: 'molo-todo-acts' }, delBtn));
@@ -1588,7 +1591,7 @@
     };
 
     const q = listData.quotas || {};
-    const qLine = `今日配额：Codex 逻辑 ${q.codex?.logical_used || 0}/10（物理 ${q.codex?.physical_attempted || 0}/40） · Gemini 逻辑 ${q.gemini?.logical_used || 0}/10（物理 ${q.gemini?.physical_attempted || 0}/30）`;
+    const qLine = `今日配额：Codex 逻辑 ${q.codex?.logical_used || 0}/5（物理 ${q.codex?.physical_attempted || 0}/30） · Gemini 逻辑 ${q.gemini?.logical_used || 0}/5（物理 ${q.gemini?.physical_attempted || 0}/30）`;
     const recentFailed = jobs.filter(j => j.status === 'failed' && j.finished_ms && (Date.now() - j.finished_ms) < 600000);
     const jobBanner = runningJobs.length
       ? h('div', { class: 'molo-toast' }, `⏳ 后台任务运行中：${runningJobs.map(j => j.label).join('、')}（完成后将自动刷新）`)

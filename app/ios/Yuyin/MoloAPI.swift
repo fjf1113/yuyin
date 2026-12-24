@@ -96,6 +96,7 @@ struct MoloContextMark: Codable, Identifiable, Equatable {
     let start_ms: Int
     let end_ms: Int?
     let tag: String
+    let location: String?
     let title: String
     let note: String
     let exclude_from_review: Int?
@@ -263,6 +264,8 @@ enum MoloMeta {
         markTags.first { $0.0 == key }?.2 ?? "bookmark.fill"
     }
 
+    static let presetLocations: [String] = ["办公室", "会议室", "实验楼", "家里", "餐厅", "外出"]
+
     static let speakerRelations: [(String, String)] = [
         ("partner", "亲密伴侣"),
         ("direct_boss", "直系领导"),
@@ -358,6 +361,7 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
     let start_ms: Int
     let end_ms: Int?
     let tag: String
+    let location: String
     let title: String
     let note: String
     let exclude_from_review: Bool
@@ -370,6 +374,7 @@ struct PendingContextMark: Codable, Identifiable, Equatable {
             start_ms: start_ms,
             end_ms: end_ms,
             tag: tag,
+            location: location.isEmpty ? nil : location,
             title: title.isEmpty ? "（待同步）" : title,
             note: note,
             exclude_from_review: exclude_from_review ? 1 : 0,
@@ -415,6 +420,7 @@ final class MoloMarkQueue: ObservableObject {
         startMs: Int,
         endMs: Int?,
         tag: String,
+        location: String = "",
         title: String,
         note: String,
         exclude: Bool
@@ -425,6 +431,7 @@ final class MoloMarkQueue: ObservableObject {
             "date": date,
             "start_ms": startMs,
             "tag": tag,
+            "location": location,
             "title": title,
             "note": note,
             "exclude_from_review": exclude,
@@ -441,6 +448,7 @@ final class MoloMarkQueue: ObservableObject {
                 start_ms: startMs,
                 end_ms: endMs,
                 tag: tag,
+                location: location,
                 title: title,
                 note: note,
                 exclude_from_review: exclude
@@ -464,6 +472,7 @@ final class MoloMarkQueue: ObservableObject {
                     "date": item.date,
                     "start_ms": item.start_ms,
                     "tag": item.tag,
+                    "location": item.location,
                     "title": item.title,
                     "note": item.note,
                     "exclude_from_review": item.exclude_from_review,

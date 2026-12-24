@@ -186,7 +186,7 @@ struct MoloReviewsView: View {
     @StateObject private var vm = MoloReviewsVM()
     @ObservedObject private var markQ = MoloMarkQueue.shared
 
-    @State private var topTab: Int = 0          // 0 每日 · 1 周月 · 2 经验库 · 3 人物
+    @State private var topTab: Int = 0          // 0 每日 · 1 周月 · 2 经验库（人物画像统一放「设置」栏）
     @State private var dailyType: Int = 0       // 0 工作 · 1 生活 · 2 待办 · 3 标记
     @State private var modelTab: Int = 0        // 0 主视角 · 1 Gemini
     @State private var periodicType: String = "weekly"
@@ -200,30 +200,24 @@ struct MoloReviewsView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 topBar
-                if topTab == 3 {
-                    MoloPersonasView()
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            banners
-                            mainContent
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .padding(.bottom, 24)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        banners
+                        mainContent
                     }
-                    .refreshable {
-                        await vm.loadOverview(selectDate: vm.selectedDate)
-                        if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .padding(.bottom, 24)
+                }
+                .refreshable {
+                    await vm.loadOverview(selectDate: vm.selectedDate)
+                    if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
                 }
             }
             .background(V5Background())
             .navigationBarHidden(true)
             .safeAreaInset(edge: .bottom) {
-                if topTab != 3 {
-                    askAIBar.padding(.horizontal, 16).padding(.bottom, 6)
-                }
+                askAIBar.padding(.horizontal, 16).padding(.bottom, 6)
             }
         }
         .sheet(isPresented: $showMarkEditor) {
@@ -279,7 +273,6 @@ struct MoloReviewsView: View {
                 Text("每日").tag(0)
                 Text("周/月").tag(1)
                 Text(vm.pendingInboxTotal > 0 ? "经验(\(vm.pendingInboxTotal))" : "经验库").tag(2)
-                Text("人物").tag(3)
             }
             .pickerStyle(.segmented)
             .onChange(of: topTab) { _, t in
@@ -436,6 +429,9 @@ struct MoloReviewsView: View {
                                     .foregroundStyle(mk.isExcluded ? V5.amber : V5.accent)
                                 Text(mk.end_ms != nil ? "\(clock(mk.start_ms))–\(clock(mk.end_ms!))" : clock(mk.start_ms))
                                     .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
+                                if let loc = mk.location, !loc.isEmpty {
+                                    Text("· \(loc)").font(.system(size: 11.5)).foregroundStyle(V5.sub)
+                                }
                                 if mk.source == "ios_pending" {
                                     Text("待同步").font(.system(size: 10.5, weight: .bold)).foregroundStyle(V5.amber)
                                 }

@@ -11,6 +11,7 @@ struct MoloMarkEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedDate: Date
     @State private var tag: String = "meeting"
+    @State private var locationText: String = ""
     @State private var startTime: Date
     @State private var endTime: Date
     @State private var useRange: Bool = true
@@ -48,6 +49,26 @@ struct MoloMarkEditorSheet: View {
                     .onChange(of: tag) { _, newTag in
                         excludeFromReview = (newTag == "entertainment")
                     }
+                }
+                Section("地点（选填，将作为上下文发给 AI）") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(MoloMeta.presetLocations, id: \.self) { loc in
+                                let sel = locationText == loc
+                                Button {
+                                    locationText = sel ? "" : loc
+                                } label: {
+                                    Text(loc)
+                                        .font(.system(size: 12.5, weight: sel ? .semibold : .regular))
+                                        .foregroundStyle(sel ? .white : V5.ink)
+                                        .padding(.horizontal, 10).padding(.vertical, 5)
+                                        .background(sel ? V5.accent : V5.cardSoft, in: Capsule())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    TextField("或输入自定义地点（如：302 会议室 / 客户现场）", text: $locationText)
                 }
                 Section("时间范围") {
                     Toggle("标注起止时间段", isOn: $useRange)
@@ -96,6 +117,7 @@ struct MoloMarkEditorSheet: View {
                 startMs: finalS,
                 endMs: finalE,
                 tag: tag,
+                location: locationText.trimmingCharacters(in: .whitespacesAndNewlines),
                 title: title.trimmingCharacters(in: .whitespacesAndNewlines),
                 note: note.trimmingCharacters(in: .whitespacesAndNewlines),
                 exclude: excludeFromReview

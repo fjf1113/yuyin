@@ -108,6 +108,9 @@ struct RecordView: View {
                     HStack(spacing: 4) {
                         Image(systemName: MoloMeta.tagIcon(mk.tag)).font(.system(size: 10.5))
                         Text(mk.title.isEmpty ? MoloMeta.tagLabel(mk.tag) : mk.title).lineLimit(1)
+                        if let loc = mk.location, !loc.isEmpty {
+                            Text("· \(loc)").font(.system(size: 10.5)).opacity(0.8)
+                        }
                         Text(clock(mk.start_ms)).font(.system(size: 10.5).monospacedDigit()).opacity(0.75)
                     }
                     .font(.system(size: 12, weight: .medium))
