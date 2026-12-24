@@ -345,6 +345,8 @@ final class AppModel: ObservableObject {
     @Published var tab = 0
     /// 0.18：别的页（设备页的曲线、标记）要今日页打开某一段：那一段的开始毫秒
     @Published var openScene: Int?
+    /// 0.20：Bark 推送 molo://review/YYYY-MM-DD 直达总结页并定位日期
+    @Published var openReviewDate: String?
     /// 时间轴显示编好的演示数据（录屏、截图用）。只在内存里，重开 App 就回到真数据；吊坠照常录、照常传。
     @Published var demoDay = Config.demo { didSet { DemoV5.on = demoDay } }
 
@@ -382,6 +384,8 @@ final class AppModel: ObservableObject {
             store.kick()
             context.flush()
             store.reportClientStatusNow()
+            MoloMarkQueue.shared.flush()
+            Task { await MoloPersonaStore.shared.refresh() }
         }
         ServerLink.shared.start()
 

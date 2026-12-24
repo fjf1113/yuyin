@@ -61,7 +61,11 @@
     }
     let o = {};
     try { o = await r.json(); } catch (_) { /* 不是 JSON */ }
-    if (!r.ok) throw new Error(r.status === 429 ? '试错太多次，10 分钟后再试' : o.error || `出错了（${r.status}）`);
+    if (!r.ok) {
+      const err = new Error(r.status === 429 ? '试错太多次，10 分钟后再试' : o.error || `出错了（${r.status}）`);
+      err.status = r.status;
+      throw err;
+    }
     return o;
   }
 
@@ -79,6 +83,10 @@
     if (m) return { view: 'day', date: m[1] };
     if (location.hash === '#/scenes') return { view: 'scenes' };
     if (location.hash === '#/overview') return { view: 'overview' };
+    if (location.hash === '#/reviews' || location.hash.startsWith('#/reviews/')) {
+      const rm = location.hash.match(/^#\/reviews\/(\d{4}-\d{2}-\d{2})$/);
+      return { view: 'reviews', date: rm ? rm[1] : null };
+    }
     return { view: 'day', date: today() };
   }
   const go = hash => { if (location.hash === hash) render(); else location.hash = hash; };
@@ -88,8 +96,8 @@
     const tab = (name, hash, label) => h('a', { href: hash, class: view === name ? 'on' : '' }, label);
     return [
       h('header', { class: 'top' }, h('div', { class: 'in' },
-        h('b', { class: 'brand' }, '余音', h('span', {}, '标注台')),
-        h('nav', {}, tab('day', `#/day/${state.date}`, '标注'), tab('scenes', '#/scenes', '分析'), tab('overview', '#/overview', '总览')),
+        h('b', { class: 'brand' }, 'Molo', h('span', {}, '控制台')),
+        h('nav', {}, tab('day', `#/day/${state.date}`, '标注'), tab('scenes', '#/scenes', '分析'), tab('overview', '#/overview', '总览'), tab('reviews', '#/reviews', '复盘')),
         h('span', { class: 'sp' }), tools, h('button', { class: 'link', onclick: logout }, '退出'))),
       ...body,
     ];
@@ -110,6 +118,7 @@
     const r = route();
     if (r.view === 'scenes') return scenesView();
     if (r.view === 'overview') return overviewView();
+    if (r.view === 'reviews') return reviewsView(r.date);
     state.date = r.date;
     return dayView();
   }
@@ -122,7 +131,7 @@
       e.preventDefault(); btn.disabled = true; err.textContent = '';
       try { await api('/admin/login', { method: 'POST', body: { password: input.value }, login: true }); state.authed = true; render(); }
       catch (x) { err.textContent = x.message; btn.disabled = false; input.select(); }
-    } }, h('h1', {}, '余音'), h('p', { class: 'sub' }, '标注台'), input, btn, err));
+    } }, h('h1', {}, 'Molo'), h('p', { class: 'sub' }, '控制台'), input, btn, err));
     input.focus();
   }
   async function logout() { overviewGen += 1; overviewActiveGen = 0; clearInterval(refreshTimer); refreshTimer = null; state.authed = false; try { await api('/admin/logout', { method: 'POST' }); } catch (_) { /* 反正要回登录页 */ } render(); }
@@ -665,11 +674,46 @@
     if (lastPlayed === s.id) { const w = makeWave(next.id); if (w?.ready) w.ws.play(); else w?.ws?.once('ready', () => w.ws.play()); }
   }
 
+  function _ensurePersonasLoaded() {
+    if (window.__moloPersonasLoaded) return;
+    window.__moloPersonasLoaded = true;
+    window.__moloPersonas = window.__moloPersonas || [];
+    api('/v1/molo/speakers').then(r => {
+      window.__moloPersonas = (r && r.personas) ? r.personas : [];
+      if (state.block) paintPanel();
+    }).catch(() => {});
+  }
+
   function buildSample(s) {
+    _ensurePersonasLoaded();
+    const personas = (window.__moloPersonas || []).filter(p => p.speaker_id && p.speaker_id !== 'me');
+    const personaName = id => (personas.find(p => p.speaker_id === id) || {}).display_name || '';
     const c = s.check || {}, grade = s.conf == null ? 'pending' : s.conf >= 0.7 ? 'clear' : s.conf >= 0.5 ? 'low' : 'unclear';
     const who = c.fixed_who || s.who || '';
+    const whoLabel = who === 'me' ? '我' : (personaName(who) || (who === 'other' ? '别人' : (who || '谁？')));
     const st = c.verdict === 'ok' && !c.fixed ? 'ok' : (c.fixed || c.verdict === 'bad') ? 'bad' : '';
     const act = (patch, next) => async () => { if (await setCheck(s, patch)) { refreshSample(s, !next); if (next) advance(s); } };
+    const enrollSel = personas.length ? h('select', {
+      class: 'who',
+      title: '把这句话认领给人物画像并录入声纹（建议选 ≥2 秒清晰原声）',
+      onchange: async e => {
+        const sid = e.target.value;
+        e.target.value = '';
+        if (!sid) return;
+        const pObj = personas.find(p => p.speaker_id === sid);
+        try {
+          const r = await api('/v1/molo/speakers/enroll', {
+            method: 'POST',
+            body: { speaker_id: sid, ids: [s.id], display_name: pObj?.display_name || sid, relation: pObj?.relation || 'other', persona_note: pObj?.persona_note || '' },
+          });
+          s.who = sid;
+          toast(`已将此句录入「${pObj?.display_name || sid}」声纹（累计 ${Number(r.seconds || 0).toFixed(1)}s），正在自动重标近 7 天对话！`);
+          refreshSample(s);
+        } catch (err) {
+          toast('录入声纹失败：' + (err.message || err) + '（请选一句 ≥2 秒的清晰说话）');
+        }
+      },
+    }, [h('option', { value: '' }, '+ 录给谁…'), ...personas.map(p => h('option', { value: p.speaker_id }, p.display_name))]) : null;
     const ta = h('textarea', { class: 'fix', rows: 1, value: c.fixed || s.text, spellcheck: false,
       oninput: e => { e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px'; },
       onkeydown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.target.blur(); } if (e.key === 'Escape') { e.target.value = c.fixed || s.text; e.target.blur(); } },
@@ -685,9 +729,10 @@
         h('button', { class: 'play', title: '听这一句（空格）', onclick: e => { e.stopPropagation(); toggle(s.id); } }),
         h('span', { class: 'when' }, clock(s.t, true)), h('i', { class: 'g ' + grade, title: { clear: '听得清', low: '拿不准', unclear: '听不清', pending: '还没复核' }[grade] }),
         s.lvl != null ? h('span', { class: 'sub', title: '人声多响' }, `${Math.round(s.lvl)} dB`) : null,
-        h('button', { class: 'who' + (who === 'me' ? ' me' : who === 'other' ? ' other' : '') + (c.fixed_who ? ' sure' : ''),
+        h('button', { class: 'who' + (who === 'me' ? ' me' : who ? ' other' : '') + (c.fixed_who ? ' sure' : ''),
           title: c.fixed_who ? '你确认过的。点一下换成另一边' : '机器认的，还没确认。点一下改成另一边',
-          onclick: act({ fixed_who: who === 'me' ? 'other' : 'me' }) }, (who === 'me' ? '我' : who === 'other' ? '别人' : '谁？') + (c.fixed_who ? ' ✓' : '')),
+          onclick: act({ fixed_who: who === 'me' ? 'other' : 'me' }) }, whoLabel + (c.fixed_who ? ' ✓' : '')),
+        enrollSel,
         h('span', { class: 'sp' }),
         h('button', { class: 'ok' + (st === 'ok' ? ' on' : ''), title: '对的（Y）', onclick: act(st === 'ok' ? { verdict: '' } : { verdict: 'ok', fixed: '' }, st !== 'ok') }, '✓'),
         h('button', { class: 'no' + (st === 'bad' ? ' on' : ''), title: '不对，再把字改对（N）',
@@ -1004,6 +1049,604 @@
     refreshTimer = setInterval(() => {
       if (state.authed && route().view === 'overview' && !document.hidden) overviewView(true);
     }, busy ? 5000 : 30000);
+  }
+
+  // =====================================================================
+  // 复盘与经验（Phase 1C：一页式分类复盘 + 手动补跑 + 场景标记 + 周月汇总 + 全量经验库 + 人物画像）
+  // =====================================================================
+  let reviewSubTab = 'daily';       // 'daily' | 'periodic' | 'playbook' | 'speakers'
+  let reviewDailyType = 'work';     // 'work' | 'life' | 'todos' | 'marks'
+  let reviewModelTab = 'primary';   // 'primary' | 'gemini'
+  let reviewPeriodicType = 'weekly';
+  let reviewPlaybookCat = 'work';   // 'inbox' | 'work' | 'social' | 'relationship'
+  let reviewSelectedDate = null;
+  let reviewToast = '';
+  let reviewEditingCardId = null;
+  let reviewJobPollTimer = null;
+
+  const genIdem = prefix => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const MARK_TAGS = [
+    ['meeting', '开会 / 评审'],
+    ['one_on_one', '1对1 汇报/沟通'],
+    ['social', '关键社交 / 饭局'],
+    ['relationship', '亲密关系 / 深聊'],
+    ['entertainment', '娱乐 / 刷视频（复盘过滤）'],
+    ['idea', '灵感 / 个人备忘'],
+    ['travel', '出差 / 休假 / 加班'],
+    ['custom', '自定义标记'],
+  ];
+  const MARK_TAG_MAP = Object.fromEntries(MARK_TAGS);
+  const SPEAKER_RELS = [
+    ['partner', '亲密伴侣'],
+    ['direct_boss', '直系领导'],
+    ['exec_boss', '公司高层'],
+    ['colleague', '同事'],
+    ['client', '客户 / 供应商'],
+    ['friend', '朋友'],
+    ['family', '家人'],
+    ['other', '其他'],
+  ];
+  const SPEAKER_REL_MAP = Object.fromEntries([['self', '本人'], ...SPEAKER_RELS]);
+
+  function hhmmFromMs(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+  function msFromDateHHMM(dateStr, hhmm) {
+    const [h, m] = String(hhmm || '09:00').split(':').map(x => parseInt(x, 10) || 0);
+    const [Y, M, D] = dateStr.split('-').map(x => parseInt(x, 10));
+    return new Date(Y, M - 1, D, h, m, 0, 0).getTime();
+  }
+
+  async function reviewsView(routeDate = null) {
+    dropCalendar();
+    if (reviewJobPollTimer) { clearTimeout(reviewJobPollTimer); reviewJobPollTimer = null; }
+    if (routeDate) reviewSelectedDate = routeDate;
+    show(shell('reviews', null, h('div', { class: 'page molo-rev' }, h('p', { class: 'boot' }, '正在加载 Molo 复盘与成长中心…'))));
+
+    let listData, pbData, jobsData, periodicData = { periodic: [] }, speakersData = { personas: [] };
+    try {
+      const reqs = [
+        api('/v1/molo/reviews?limit=30'),
+        api('/v1/molo/playbooks'),
+        api('/v1/molo/jobs'),
+      ];
+      if (reviewSubTab === 'periodic') reqs.push(api(`/v1/molo/periodic?type=${encodeURIComponent(reviewPeriodicType)}`));
+      if (reviewSubTab === 'speakers') reqs.push(api('/v1/molo/speakers'));
+      const res = await Promise.all(reqs);
+      listData = res[0]; pbData = res[1]; jobsData = res[2];
+      if (reviewSubTab === 'periodic') periodicData = res[3] || { periodic: [] };
+      if (reviewSubTab === 'speakers') speakersData = res[3] || { personas: [] };
+    } catch (e) {
+      return show(shell('reviews', null, h('div', { class: 'page molo-rev' }, h('p', { class: 'err' }, '加载失败：' + e.message))));
+    }
+
+    const reviews = listData.reviews || [];
+    const pb = pbData.playbooks || { work: [], social: [], relationship: [], relationship_inbox: [] };
+    const inboxCount = (pb.relationship_inbox || []).length;
+    const jobs = jobsData.jobs || [];
+    const runningJobs = jobs.filter(j => j.status === 'running');
+    if (runningJobs.length) {
+      reviewJobPollTimer = setTimeout(() => { if (route().view === 'reviews') reviewsView(reviewSelectedDate); }, 4500);
+    }
+
+    const todayStr = today();
+    if (!reviewSelectedDate) reviewSelectedDate = reviews.length ? reviews[0].date : todayStr;
+
+    let detail = null;
+    let dayMarks = [];
+    if (reviewSubTab === 'daily' && reviewSelectedDate) {
+      try {
+        detail = await api(`/v1/molo/review?date=${encodeURIComponent(reviewSelectedDate)}`);
+        dayMarks = detail.context_marks || [];
+      } catch (_) {
+        detail = null;
+        try {
+          const mkRes = await api(`/v1/molo/marks?date=${encodeURIComponent(reviewSelectedDate)}`);
+          dayMarks = mkRes.marks || [];
+        } catch (__) { dayMarks = []; }
+      }
+    }
+
+    const pendingIdemKeys = window.__moloIdemKeys || (window.__moloIdemKeys = new Map());
+    const getOrCreateIdem = (prefix, id, action, version) => {
+      const k = `${prefix}:${id}:${action}:${version}`;
+      if (!pendingIdemKeys.has(k)) pendingIdemKeys.set(k, genIdem(prefix));
+      return { cacheKey: k, idemKey: pendingIdemKeys.get(k) };
+    };
+
+    const doTodoAction = async (td, action, btn) => {
+      btn.disabled = true;
+      const { cacheKey, idemKey } = getOrCreateIdem('todo', td.todo_id, action, td.version);
+      try {
+        const res = await api('/v1/molo/todos/action', {
+          method: 'POST',
+          body: { todo_id: td.todo_id, action, version: td.version, idempotency_key: idemKey },
+        });
+        pendingIdemKeys.delete(cacheKey);
+        reviewToast = res.message || (action === 'promote' ? '已秒速写入明早 07:30 iCloud 提醒' : '已撤销提醒');
+      } catch (e) {
+        if (e && e.status && e.status >= 400 && e.status < 500) pendingIdemKeys.delete(cacheKey);
+        reviewToast = '操作失败：' + e.message;
+      }
+      reviewsView(reviewSelectedDate);
+    };
+
+    const doPlaybookAction = async (card, action, btn, edits = null) => {
+      if (btn) btn.disabled = true;
+      const { cacheKey, idemKey } = getOrCreateIdem('pb', card.card_id, action, card.version);
+      try {
+        const body = { card_id: card.card_id, action, version: card.version, idempotency_key: idemKey };
+        if (edits) body.edits = edits;
+        await api('/v1/molo/playbooks/action', { method: 'POST', body });
+        pendingIdemKeys.delete(cacheKey);
+        reviewEditingCardId = null;
+        reviewToast = action === 'approve' ? '已认可并写入经验库' : action === 'edit' ? '已保存修改并同步 iCloud' : '已从经验库删除';
+      } catch (e) {
+        if (e && e.status && e.status >= 400 && e.status < 500) pendingIdemKeys.delete(cacheKey);
+        reviewToast = '操作失败：' + e.message;
+      }
+      reviewsView(reviewSelectedDate);
+    };
+
+    const doRerun = async (dateStr, stage, btn) => {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('/v1/molo/reviews/rerun', { method: 'POST', body: { date: dateStr, stage } });
+        reviewToast = res.already_running
+          ? `${dateStr}（${stage}）正在后台补跑中，完成后会自动刷新…`
+          : `已触发 ${dateStr}（${stage}）后台补跑，完成后将自动刷新页面！`;
+      } catch (e) {
+        reviewToast = '触发补跑失败：' + e.message;
+      }
+      reviewsView(reviewSelectedDate);
+    };
+
+    const doGeneratePeriodic = async (ptype, dateStr, btn) => {
+      if (btn) btn.disabled = true;
+      try {
+        await api('/v1/molo/periodic/generate', { method: 'POST', body: { period_type: ptype, date: dateStr } });
+        reviewToast = `已开始生成 ${ptype === 'weekly' ? '周' : '月'}复盘（基于 ${dateStr} 所在周期），完成后自动刷新…`;
+      } catch (e) {
+        reviewToast = '触发周期汇总失败：' + e.message;
+      }
+      reviewsView(reviewSelectedDate);
+    };
+
+    const subTabBtn = (key, label) => h('button', {
+      class: 'molo-seg' + (reviewSubTab === key ? ' on' : ''),
+      onclick: () => { reviewSubTab = key; reviewToast = ''; reviewsView(reviewSelectedDate); },
+    }, label);
+
+    const renderListBullets = items => {
+      const arr = (items || []).filter(Boolean);
+      if (!arr.length) return h('p', { class: 'muted' }, '（无）');
+      return h('ul', { class: 'molo-ul' }, arr.map(x => h('li', {}, typeof x === 'string' ? x : JSON.stringify(x))));
+    };
+
+    const renderSecondOpinionPanel = (so, dateStr, stageKey) => {
+      if (!so || so.status === 'disabled' || so.status === 'skipped') {
+        return h('div', { class: 'molo-so muted' }, '未启用 Gemini 第二视角');
+      }
+      if (so.status === 'skipped_failover') {
+        const rerunBtn = h('button', { class: 'btn molo-act ghost' }, '用 Codex 补跑对比');
+        rerunBtn.onclick = () => doRerun(dateStr, stageKey, rerunBtn);
+        return h('div', { class: 'molo-so' },
+          h('p', { class: 'muted' }, so.note || '主复盘已由 Gemini 自动兜底完成。'),
+          rerunBtn);
+      }
+      if (so.status !== 'done') {
+        const rerunBtn = h('button', { class: 'btn molo-act' }, '立即补跑双视角');
+        rerunBtn.onclick = () => doRerun(dateStr, stageKey, rerunBtn);
+        return h('div', { class: 'molo-so' },
+          h('p', { class: 'molo-warn' }, `Gemini 第二视角状态：${so.status === 'deferred_quota' ? '额度顺延，可手动立即补跑' : so.status}`),
+          rerunBtn);
+      }
+      const phrasings = (so.better_phrasings || []).map(p => h('div', { class: 'molo-phrase' },
+        p.original ? h('div', { class: 'muted' }, `原话：「${p.original}」`) : null,
+        p.suggested ? h('div', {}, `更圆滑说法：「${p.suggested}」`) : null,
+        p.why ? h('div', { class: 'muted' }, `原因：${p.why}`) : null));
+      return h('div', { class: 'molo-so' },
+        h('div', { class: 'molo-so-hd' }, `Gemini 第二视角（${so._model || 'gemini-4-neon-high'}）`),
+        so.blind_spots?.length ? h('div', {}, h('b', {}, '盲点与另一种解读'), renderListBullets(so.blind_spots)) : null,
+        phrasings.length ? h('div', {}, h('b', {}, '高情商替代话术'), ...phrasings) : null,
+        so.long_term_takeaway ? h('div', { class: 'molo-takeaway' }, `长期成长建议：${so.long_term_takeaway}`) : null);
+    };
+
+    const renderStageSingleView = (title, stObj, kind, stageKey) => {
+      const rerunBtn = h('button', { class: 'btn molo-act ghost' }, '立即补跑 / 重算');
+      rerunBtn.onclick = () => doRerun(reviewSelectedDate, stageKey, rerunBtn);
+      if (!stObj || stObj.status === 'pending') {
+        return h('div', { class: 'card molo-stage' },
+          h('div', { class: 'molo-stage-hd' }, h('h3', {}, title), rerunBtn),
+          h('p', { class: 'muted' }, '尚未生成（等待区间音频与转写定稿，或点击右上角立即手动触发）'));
+      }
+      if (stObj.status === 'empty') {
+        return h('div', { class: 'card molo-stage' },
+          h('div', { class: 'molo-stage-hd' }, h('h3', {}, title), rerunBtn),
+          h('p', { class: 'muted' }, '该时段无有效对话记录'));
+      }
+      if (stObj.status === 'deferred_quota' || stObj.status === 'failed_retryable' || stObj.status === 'failed_permanent' || stObj.status === 'blocked') {
+        const primaryBtn = h('button', { class: 'btn molo-act' }, '立即补跑');
+        primaryBtn.onclick = () => doRerun(reviewSelectedDate, stageKey, primaryBtn);
+        return h('div', { class: 'card molo-stage' },
+          h('div', { class: 'molo-stage-hd' }, h('h3', {}, title), primaryBtn),
+          h('p', { class: 'molo-warn' }, `当前状态：${stObj.status === 'deferred_quota' ? '额度受限已顺延（开启互备后将自动切换另一模型，也可点此立即补跑）' : stObj.status}`));
+      }
+      const p = stObj.primary || {};
+      const blocks = [];
+      if (p._failover_from) {
+        blocks.push(h('p', { class: 'molo-pill good' }, `主模型限流，已自动切换 ${p._model || 'Gemini'} 兜底生成（未扣主模型额度）`));
+      }
+      if (kind === 'work') {
+        if (p.headline) blocks.push(h('p', { class: 'molo-lead' }, p.headline));
+        if (p.highlights?.length) blocks.push(h('h4', {}, '核心推进'), renderListBullets(p.highlights));
+        if (p.tech_and_project?.length) blocks.push(h('h4', {}, '技术 / 项目管理'), renderListBullets(p.tech_and_project));
+        if (p.communication_and_org?.length) blocks.push(h('h4', {}, '沟通与跨部门协同'), renderListBullets(p.communication_and_org));
+        if (p.growth_insights?.length) blocks.push(h('h4', {}, '个人成长洞察'), renderListBullets(p.growth_insights));
+      } else {
+        if (p.life_headline) blocks.push(h('p', { class: 'molo-lead' }, p.life_headline));
+        if (p.highlights?.length) blocks.push(h('h4', {}, '要点'), renderListBullets(p.highlights));
+        if (p.work_supplement?.length) blocks.push(h('h4', {}, '晚间工作补充'), renderListBullets(p.work_supplement));
+        if (p.relationship_coach?.length) {
+          blocks.push(h('h4', {}, '亲密关系沟通教练'), ...p.relationship_coach.map(c => (typeof c === 'object' && c)
+            ? h('div', { class: 'molo-coach' },
+                c.scene ? h('b', {}, c.scene) : null,
+                c.quote ? h('div', { class: 'muted' }, `原话：「${c.quote}」`) : null,
+                c.needs ? h('div', {}, `双方需求：${c.needs}`) : null,
+                c.better_phrasing ? h('div', {}, `下次可换说法：「${c.better_phrasing}」`) : null)
+            : h('div', { class: 'molo-coach' }, String(c))));
+        }
+        if (p.social_playbook?.length) blocks.push(h('h4', {}, '社交与向上表达'), renderListBullets(p.social_playbook));
+        if (p.growth_insights?.length) blocks.push(h('h4', {}, '个人成长洞察'), renderListBullets(p.growth_insights));
+      }
+      const hasSo = stObj.second_opinion && stObj.second_opinion.status === 'done';
+      const switchBar = h('div', { class: 'molo-chips', style: 'margin:8px 0 12px' },
+        h('button', {
+          class: 'molo-chip' + (reviewModelTab === 'primary' ? ' on' : ''),
+          onclick: () => { reviewModelTab = 'primary'; reviewsView(reviewSelectedDate); },
+        }, `主视角 (${p._model || 'Codex'})`),
+        h('button', {
+          class: 'molo-chip' + (reviewModelTab === 'gemini' ? ' on' : ''),
+          onclick: () => { reviewModelTab = 'gemini'; reviewsView(reviewSelectedDate); },
+        }, `Gemini 第二视角${hasSo ? ' ✦' : ''}`));
+
+      return h('div', { class: 'card molo-stage' },
+        h('div', { class: 'molo-stage-hd' },
+          h('h3', {}, title),
+          h('div', { class: 'molo-btn-row' },
+            stObj.tail_confidence === 'provisional_tail' ? h('span', { class: 'molo-pill warn' }, '暂定尾包') : null,
+            rerunBtn)),
+        switchBar,
+        reviewModelTab === 'primary' ? h('div', {}, ...blocks) : renderSecondOpinionPanel(stObj.second_opinion, reviewSelectedDate, stageKey));
+    };
+
+    const renderTodosCard = todos => {
+      const arr = todos || [];
+      if (!arr.length) return h('div', { class: 'card molo-stage' }, h('h3', {}, '次日 07:30 提醒与候选待办'), h('p', { class: 'muted' }, '今日暂无提取到的待办事项'));
+      const statusLabel = {
+        synced: '已入 07:30 提醒',
+        candidate: '待确认候选',
+        syncing: '同步中',
+        revoked: '已撤销',
+        failed: '待重试',
+        skipped_past: '已过期跳过',
+        disabled: '提醒已关闭',
+        stale: '原话已变更',
+        conflict_manual_edit: '手机已手动修改',
+        conflict_duplicate_tags: '存在重复提醒冲突',
+        needs_recheck_source_changed: '来源原话已变化，请核对',
+      };
+      return h('div', { class: 'card molo-stage' },
+        h('h3', {}, `次日 07:30 提醒与候选待办（共 ${arr.length} 条）`),
+        ...arr.map(td => {
+          const actions = [];
+          if (td.status === 'candidate' || td.status === 'revoked' || td.status === 'failed') {
+            const b = h('button', { class: 'btn molo-act' }, '加入 07:30 提醒');
+            b.onclick = () => doTodoAction(td, 'promote', b);
+            actions.push(b);
+          } else if (td.status === 'synced' || td.status === 'needs_recheck_source_changed') {
+            const b = h('button', { class: 'btn molo-act ghost' }, '撤销提醒');
+            b.onclick = () => doTodoAction(td, 'revoke', b);
+            actions.push(b);
+          }
+          const bad = td.status.startsWith('conflict_') || td.status === 'needs_recheck_source_changed' || td.status === 'failed';
+          return h('div', { class: 'molo-todo' + (bad ? ' conflict' : '') },
+            h('div', { class: 'molo-todo-main' },
+              h('div', { class: 'molo-todo-top' },
+                h('span', { class: 'molo-pill ' + (td.status === 'synced' ? 'good' : bad ? 'warn' : '') }, statusLabel[td.status] || td.status),
+                h('span', { class: 'muted' }, `${td.due_date || ''} ${td.due_time || '07:30'} · ${td.category === 'work' ? '工作' : '生活'}`)),
+              h('div', { class: 'molo-todo-title' }, td.title),
+              td.source_quote ? h('div', { class: 'muted molo-quote' }, `原话：「${td.source_quote}」`) : null,
+              td.conflict_reason ? h('div', { class: 'molo-warn' }, `提示：${td.conflict_reason}`) : null),
+            h('div', { class: 'molo-todo-acts' }, ...actions));
+        }));
+    };
+
+    const renderMarksPanel = () => {
+      const tagSel = h('select', { class: 'molo-inp' }, MARK_TAGS.map(([k, lbl]) => h('option', { value: k }, lbl)));
+      const startInp = h('input', { class: 'molo-inp', type: 'time', value: '09:30' });
+      const endInp = h('input', { class: 'molo-inp', type: 'time', value: '11:00' });
+      const titleInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '场景/会议主题（如：电热合金数据平台评审会）' });
+      const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '补充上下文：关键参会人、讨论核心、你希望 AI 重点关注什么…' });
+      const exclChk = h('input', { type: 'checkbox' });
+      tagSel.onchange = () => { exclChk.checked = (tagSel.value === 'entertainment'); };
+      const saveBtn = h('button', { class: 'btn molo-act' }, '保存场景标记');
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        try {
+          await api('/v1/molo/marks', {
+            method: 'POST',
+            body: {
+              date: reviewSelectedDate,
+              start_ms: msFromDateHHMM(reviewSelectedDate, startInp.value),
+              end_ms: endInp.value ? msFromDateHHMM(reviewSelectedDate, endInp.value) : null,
+              tag: tagSel.value,
+              title: titleInp.value.trim(),
+              note: noteInp.value.trim(),
+              exclude_from_review: exclChk.checked,
+              source: 'web',
+            },
+          });
+          reviewToast = '已保存场景标记！点击「立即补跑」即可结合新上下文重新总结。';
+        } catch (e) {
+          reviewToast = '保存失败：' + e.message;
+        }
+        reviewsView(reviewSelectedDate);
+      };
+      const rerunDayBtn = h('button', { class: 'btn molo-act ghost' }, '按最新标记重跑当天复盘');
+      rerunDayBtn.onclick = () => doRerun(reviewSelectedDate, 'both', rerunDayBtn);
+
+      return h('div', {},
+        h('div', { class: 'card molo-stage' },
+          h('div', { class: 'molo-stage-hd' }, h('h3', {}, `为 ${reviewSelectedDate} 添加场景 / 会议上下文`), rerunDayBtn),
+          h('div', { class: 'molo-form-grid' },
+            h('label', {}, '类型', tagSel),
+            h('label', {}, '开始时间', startInp),
+            h('label', {}, '结束时间', endInp)),
+          h('div', { class: 'molo-form-row' }, titleInp),
+          h('div', { class: 'molo-form-row' }, noteInp),
+          h('div', { class: 'molo-stage-hd', style: 'margin-top:8px' },
+            h('label', { class: 'muted', style: 'display:flex;align-items:center;gap:6px;font-size:13px' }, exclChk, '复盘时过滤忽略此时间段（省 Token，适合刷视频/娱乐）'),
+            saveBtn)),
+        h('div', { class: 'card molo-stage' },
+          h('h3', {}, `当天已保存的场景标记（${dayMarks.length}）`),
+          dayMarks.length
+            ? h('div', {}, ...dayMarks.map(m => {
+                const delBtn = h('button', { class: 'btn molo-act ghost' }, '删除');
+                delBtn.onclick = async () => {
+                  delBtn.disabled = true;
+                  try {
+                    await api('/v1/molo/marks/delete', { method: 'POST', body: { mark_id: m.mark_id } });
+                    reviewToast = '已删除场景标记';
+                  } catch (e) { reviewToast = '删除失败：' + e.message; }
+                  reviewsView(reviewSelectedDate);
+                };
+                const span = m.end_ms ? `${hhmmFromMs(m.start_ms)}–${hhmmFromMs(m.end_ms)}` : hhmmFromMs(m.start_ms);
+                return h('div', { class: 'molo-todo' },
+                  h('div', { class: 'molo-todo-main' },
+                    h('div', { class: 'molo-todo-top' },
+                      h('span', { class: 'molo-pill ' + (m.exclude_from_review ? 'warn' : 'good') }, MARK_TAG_MAP[m.tag] || m.tag),
+                      h('span', { class: 'muted' }, `${span}${m.exclude_from_review ? ' · 复盘自动忽略' : ''}`)),
+                    h('div', { class: 'molo-todo-title' }, m.title || '（无标题）'),
+                    m.note ? h('div', { class: 'muted molo-quote' }, m.note) : null),
+                  h('div', { class: 'molo-todo-acts' }, delBtn));
+              }))
+            : h('p', { class: 'muted' }, '当天暂无手动标记。添加了会议主题或娱乐过滤后，AI 复盘将更精准。')));
+    };
+
+    const renderPlaybookSection = () => {
+      const catBtn = (k, label, cnt) => h('button', {
+        class: 'molo-chip' + (reviewPlaybookCat === k ? ' on' : ''),
+        onclick: () => { reviewPlaybookCat = k; reviewEditingCardId = null; reviewsView(reviewSelectedDate); },
+      }, `${label} (${cnt})`);
+      const cards = reviewPlaybookCat === 'inbox' ? (pb.relationship_inbox || []) : (pb[reviewPlaybookCat] || []);
+      return h('div', {},
+        h('div', { class: 'molo-chips' },
+          catBtn('inbox', '待审批', inboxCount),
+          catBtn('work', '工作经验', (pb.work || []).length),
+          catBtn('social', '社交秘诀', (pb.social || []).length),
+          catBtn('relationship', '亲密关系', (pb.relationship || []).length)),
+        cards.length
+          ? h('div', {}, ...cards.map(c => {
+              if (reviewEditingCardId === c.card_id) {
+                const tInp = h('input', { class: 'molo-inp', value: c.title || '' });
+                const iInp = h('textarea', { class: 'molo-inp', rows: 2 }, c.insight || '');
+                const rInp = h('input', { class: 'molo-inp', value: c.actionable_rule || '', placeholder: '可执行准则' });
+                const cSel = h('select', { class: 'molo-inp' },
+                  [['work', '工作经验'], ['social', '社交秘诀'], ['relationship', '亲密关系']].map(([k, l]) =>
+                    h('option', { value: k, selected: c.display_category === k }, l)));
+                const saveB = h('button', { class: 'btn molo-act' }, '保存');
+                const cancelB = h('button', { class: 'btn molo-act ghost' }, '取消');
+                saveB.onclick = () => doPlaybookAction(c, 'edit', saveB, {
+                  title: tInp.value, insight: iInp.value, actionable_rule: rInp.value, display_category: cSel.value,
+                });
+                cancelB.onclick = () => { reviewEditingCardId = null; reviewsView(reviewSelectedDate); };
+                return h('div', { class: 'card molo-stage' },
+                  h('h3', {}, '编辑经验卡片'),
+                  h('div', { class: 'molo-form-row' }, tInp),
+                  h('div', { class: 'molo-form-row' }, iInp),
+                  h('div', { class: 'molo-form-row' }, rInp),
+                  h('div', { class: 'molo-form-row' }, cSel),
+                  h('div', { class: 'molo-btn-row' }, saveB, cancelB));
+              }
+              const btns = [];
+              if (c.status === 'pending') {
+                const okBtn = h('button', { class: 'btn molo-act' }, '认可入库');
+                okBtn.onclick = () => doPlaybookAction(c, 'approve', okBtn);
+                btns.push(okBtn);
+              }
+              const editBtn = h('button', { class: 'btn molo-act ghost' }, '编辑');
+              editBtn.onclick = () => { reviewEditingCardId = c.card_id; reviewsView(reviewSelectedDate); };
+              const delBtn = h('button', { class: 'btn molo-act ghost' }, c.status === 'pending' ? '丢弃' : '删除');
+              delBtn.onclick = () => doPlaybookAction(c, 'delete', delBtn);
+              btns.push(editBtn, delBtn);
+              return h('div', { class: 'card molo-stage' },
+                h('div', { class: 'molo-stage-hd' },
+                  h('h3', {}, c.title),
+                  h('span', { class: 'muted' }, `${c.date}${c.topic ? ' · ' + c.topic : ''}`)),
+                h('p', {}, c.insight),
+                c.actionable_rule ? h('p', { class: 'molo-lead' }, `准则：${c.actionable_rule}`) : null,
+                c.source_quote ? h('p', { class: 'muted molo-quote' }, `原话：「${c.source_quote}」`) : null,
+                h('div', { class: 'molo-btn-row' }, ...btns));
+            }))
+          : h('div', { class: 'card molo-stage' }, h('p', { class: 'muted' }, reviewPlaybookCat === 'inbox' ? '目前没有待审批的经验卡片。' : '该分类暂无经验卡片。')));
+    };
+
+    const renderPeriodicSection = () => {
+      const items = periodicData.periodic || [];
+      const genBtn = h('button', { class: 'btn molo-act' }, reviewPeriodicType === 'weekly' ? '生成本周复盘汇总' : '生成本月复盘汇总');
+      genBtn.onclick = () => doGeneratePeriodic(reviewPeriodicType, reviewSelectedDate || todayStr, genBtn);
+      return h('div', {},
+        h('div', { class: 'molo-stage-hd', style: 'margin-bottom:10px' },
+          h('div', { class: 'molo-chips', style: 'margin:0' },
+            h('button', { class: 'molo-chip' + (reviewPeriodicType === 'weekly' ? ' on' : ''), onclick: () => { reviewPeriodicType = 'weekly'; reviewsView(reviewSelectedDate); } }, '周复盘'),
+            h('button', { class: 'molo-chip' + (reviewPeriodicType === 'monthly' ? ' on' : ''), onclick: () => { reviewPeriodicType = 'monthly'; reviewsView(reviewSelectedDate); } }, '月复盘')),
+          genBtn),
+        items.length
+          ? h('div', {}, ...items.map(it => {
+              const s = it.summary || {};
+              return h('div', { class: 'card molo-stage' },
+                h('div', { class: 'molo-stage-hd' },
+                  h('h3', {}, `${it.period_key.split(':').pop()}（${it.start_date} ~ ${it.end_date}）`),
+                  h('span', { class: 'muted' }, `${it.model || it.provider}`)),
+                s.headline ? h('p', { class: 'molo-lead' }, s.headline) : null,
+                s.work_summary?.length ? h('div', {}, h('h4', {}, '工作与研发汇总'), renderListBullets(s.work_summary)) : null,
+                s.life_and_social?.length ? h('div', {}, h('h4', {}, '生活与社交观察'), renderListBullets(s.life_and_social)) : null,
+                s.recurring_patterns?.length ? h('div', {}, h('h4', {}, '反复出现的模式'), renderListBullets(s.recurring_patterns)) : null,
+                s.growth_wins?.length ? h('div', {}, h('h4', {}, '亮点与经验沉淀'), renderListBullets(s.growth_wins)) : null,
+                s.next_period_focus?.length ? h('div', {}, h('h4', {}, '下一周期抓手'), renderListBullets(s.next_period_focus)) : null);
+            }))
+          : h('div', { class: 'card molo-stage' }, h('p', { class: 'muted' }, '暂无已生成的周期汇总，点击右上角按钮即可基于每日复盘一键生成并同步 iCloud Markdown。')));
+    };
+
+    const renderSpeakersSection = () => {
+      const personas = speakersData.personas || [];
+      const nameInp = h('input', { class: 'molo-inp', placeholder: '称呼（如：女朋友、陶总、杨工）' });
+      const idInp = h('input', { class: 'molo-inp', placeholder: '英文ID（选填，如 gf / boss_tao）' });
+      const relSel = h('select', { class: 'molo-inp' }, SPEAKER_RELS.map(([k, l]) => h('option', { value: k }, l)));
+      const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '人物画像：性格特点、沟通偏好、关系背景（如：看重结论先行与数据价值 / 下班累了先共情别讲道理）' });
+      const addBtn = h('button', { class: 'btn molo-act' }, '保存人物画像');
+      addBtn.onclick = async () => {
+        if (!nameInp.value.trim()) { reviewToast = '请填写人物称呼'; return reviewsView(reviewSelectedDate); }
+        addBtn.disabled = true;
+        try {
+          await api('/v1/molo/speakers', {
+            method: 'POST',
+            body: {
+              speaker_id: idInp.value.trim(),
+              display_name: nameInp.value.trim(),
+              relation: relSel.value,
+              persona_note: noteInp.value.trim(),
+            },
+          });
+          reviewToast = `已保存「${nameInp.value.trim()}」的人物画像，复盘时将自动带入参考！`;
+        } catch (e) { reviewToast = '保存失败：' + e.message; }
+        reviewsView(reviewSelectedDate);
+      };
+      return h('div', {},
+        h('div', { class: 'card molo-stage' },
+          h('h3', {}, '新增 / 更新关键人物画像'),
+          h('div', { class: 'molo-form-grid' },
+            h('label', {}, '称呼', nameInp),
+            h('label', {}, '关系', relSel),
+            h('label', {}, 'ID（选填）', idInp)),
+          h('div', { class: 'molo-form-row' }, noteInp),
+          h('div', { class: 'molo-btn-row' }, addBtn)),
+        h('div', { class: 'card molo-stage' },
+          h('h3', {}, `已配置的人物与声纹库（${personas.length}）`),
+          personas.length
+            ? h('div', {}, ...personas.map(p => {
+                const delBtn = p.speaker_id !== 'me' ? h('button', { class: 'btn molo-act ghost' }, '删除') : null;
+                if (delBtn) delBtn.onclick = async () => {
+                  delBtn.disabled = true;
+                  try {
+                    await api('/v1/molo/speakers/delete', { method: 'POST', body: { speaker_id: p.speaker_id } });
+                    reviewToast = `已删除人物「${p.display_name}」`;
+                  } catch (e) { reviewToast = '删除失败：' + e.message; }
+                  reviewsView(reviewSelectedDate);
+                };
+                return h('div', { class: 'molo-todo' },
+                  h('div', { class: 'molo-todo-main' },
+                    h('div', { class: 'molo-todo-top' },
+                      h('span', { class: 'molo-pill ' + (p.voice_enrolled ? 'good' : '') }, p.voice_enrolled ? `声纹已录 (${Number(p.voice_seconds || 0).toFixed(1)}s)` : '仅画像（待录声纹）'),
+                      h('span', { class: 'muted' }, `${SPEAKER_REL_MAP[p.relation] || p.relation} · id: ${p.speaker_id}`)),
+                    h('div', { class: 'molo-todo-title' }, p.display_name),
+                    p.persona_note ? h('div', { class: 'muted molo-quote' }, p.persona_note) : null),
+                  h('div', { class: 'molo-todo-acts' }, delBtn));
+              }))
+            : h('p', { class: 'muted' }, '暂无人物画像。添加伴侣、领导或核心同事后，AI 复盘会结合其画像给出更贴合情境的沟通建议。')));
+    };
+
+    const q = listData.quotas || {};
+    const qLine = `今日配额：Codex 逻辑 ${q.codex?.logical_used || 0}/5（物理 ${q.codex?.physical_attempted || 0}/24） · Gemini 逻辑 ${q.gemini?.logical_used || 0}/5（物理 ${q.gemini?.physical_attempted || 0}/16）`;
+    const recentFailed = jobs.filter(j => j.status === 'failed' && j.finished_ms && (Date.now() - j.finished_ms) < 600000);
+    const jobBanner = runningJobs.length
+      ? h('div', { class: 'molo-toast' }, `⏳ 后台任务运行中：${runningJobs.map(j => j.label).join('、')}（完成后将自动刷新）`)
+      : (recentFailed.length
+        ? h('div', { class: 'molo-toast' }, `⚠️ 最近补跑未完成：${recentFailed[0].label} — ${(recentFailed[0].error || '阶段被门禁/配额拦截').slice(0, 140)}`)
+        : null);
+
+    let bodyNode;
+    if (reviewSubTab === 'periodic') {
+      bodyNode = renderPeriodicSection();
+    } else if (reviewSubTab === 'playbook') {
+      bodyNode = renderPlaybookSection();
+    } else if (reviewSubTab === 'speakers') {
+      bodyNode = renderSpeakersSection();
+    } else {
+      const dateItems = reviews.some(r => r.date === todayStr)
+        ? reviews
+        : [{ date: todayStr, has_gemini: false }, ...reviews];
+      const dateChips = h('div', { class: 'molo-chips' }, dateItems.map(r => h('button', {
+        class: 'molo-chip' + (r.date === reviewSelectedDate ? ' on' : ''),
+        onclick: () => { reviewSelectedDate = r.date; go(`#/reviews/${r.date}`); },
+      }, `${r.date.slice(5)}${r.has_gemini ? ' ✦' : ''}`)));
+
+      const stages = detail?.stages || {};
+      const todoCount = (detail?.todos || []).length;
+      const typeBtn = (k, label) => h('button', {
+        class: 'molo-seg small' + (reviewDailyType === k ? ' on' : ''),
+        onclick: () => { reviewDailyType = k; reviewsView(reviewSelectedDate); },
+      }, label);
+
+      let activeCard;
+      if (reviewDailyType === 'work') {
+        activeCard = renderStageSingleView('今日工作复盘', stages.work_base, 'work', 'work_base');
+      } else if (reviewDailyType === 'life') {
+        activeCard = h('div', {},
+          renderStageSingleView('今日生活复盘 & 晚间工作补充', stages.evening_base, 'evening', 'evening_base'),
+          stages.late_delta && stages.late_delta.status !== 'pending' && stages.late_delta.status !== 'empty'
+            ? renderStageSingleView('22:20 后静默补齐', stages.late_delta, 'evening', 'late_delta') : null,
+          stages.correction_delta && stages.correction_delta.status !== 'pending' && stages.correction_delta.status !== 'empty'
+            ? renderStageSingleView('迟到 / 精修增量纠偏', stages.correction_delta, 'evening', 'correction_delta') : null);
+      } else if (reviewDailyType === 'todos') {
+        activeCard = renderTodosCard(detail?.todos || []);
+      } else {
+        activeCard = renderMarksPanel();
+      }
+
+      bodyNode = h('div', {},
+        dateChips,
+        h('div', { class: 'molo-segs molo-typebar' },
+          typeBtn('work', '工作复盘'),
+          typeBtn('life', '生活复盘'),
+          typeBtn('todos', `待办提醒 (${todoCount})`),
+          typeBtn('marks', `场景标记 (${dayMarks.length})`)),
+        activeCard);
+    }
+
+    show(shell('reviews', null, h('div', { class: 'page molo-rev' },
+      h('div', { class: 'molo-segs' },
+        subTabBtn('daily', '每日复盘'),
+        subTabBtn('periodic', '周/月汇总'),
+        subTabBtn('playbook', `经验库${inboxCount ? ` (${inboxCount}待审)` : ''}`),
+        subTabBtn('speakers', '人物画像')),
+      h('p', { class: 'muted molo-quota' }, qLine),
+      jobBanner,
+      reviewToast ? h('div', { class: 'molo-toast' }, reviewToast) : null,
+      bodyNode)));
   }
 
   // ---------- 快捷键 ----------

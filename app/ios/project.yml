@@ -28,12 +28,12 @@ targets:
       path: Yuyin/Info.plist
       properties:
         CFBundleDisplayName: Molo
-        CFBundleShortVersionString: "0.19.0"
-        CFBundleVersion: "46"
+        CFBundleShortVersionString: "0.20.0"
+        CFBundleVersion: "47"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
-            CFBundleURLSchemes: [yuyin]
+            CFBundleURLSchemes: [yuyin, molo]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIBackgroundModes: [bluetooth-central, location]
         NSLocationWhenInUseUsageDescription: 记下你走过的路线，和说的话对上，只传给你家里的电脑。

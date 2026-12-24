@@ -9,6 +9,9 @@ struct RecordView: View {
     @State private var path: [Int] = []
     @State private var picking = Config.arg("-cal") != nil
     @State private var gap: GapItem?
+    @State private var showMarkEditor = false
+    @State private var dayMarks: [MoloContextMark] = []
+    @ObservedObject private var markQ = MoloMarkQueue.shared
     struct GapItem: Identifiable { let a: Int, b: Int; var id: Int { a } }
     @State private var lens: Lens = UserDefaults.standard.object(forKey: "todayFocusOnly") as? Bool == false ? .all : .focus
     @AppStorage("xrayMode") private var xray = false
@@ -23,6 +26,7 @@ struct RecordView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     header
+                    marksStrip
                     PendingBanner()
                     if let at = app.dayStale, day != nil { StaleBanner(at: at) { Task { await app.refresh() } } }
                     if let d = day, !scenes.isEmpty {
@@ -38,10 +42,12 @@ struct RecordView: View {
             .toolbar(.hidden, for: .navigationBar)
         }
         .task(id: app.dateKey) {
+            await loadDayMarks()
             while !Task.isCancelled { await app.refresh(); try? await Task.sleep(nanoseconds: isToday || day == nil ? 3_000_000_000 : 20_000_000_000) }
         }
         .sheet(isPresented: $picking) { MonthCalendarSheet(selected: app.date) { pick($0) }.presentationDetents([.fraction(0.64), .large]) }
         .sheet(item: $gap) { g in GapSheet(date: app.dateKey, a: g.a, b: g.b) { Task { await app.refresh() } }.presentationDetents([.medium, .large]) }
+        .sheet(isPresented: $showMarkEditor) { MoloMarkEditorSheet(defaultDate: app.date) { Task { await loadDayMarks() } }.presentationDetents([.large]) }
         .onAppear { openPending() }
         .onChange(of: app.openScene) { _, _ in openPending() }
         .onChange(of: scenes.count) { _, n in      // 截图用：-ep 4 打开第 5 段的详情
@@ -85,6 +91,42 @@ struct RecordView: View {
                     .background(xray ? AnyShapeStyle(V5.xray) : AnyShapeStyle(V5.xraySoft), in: Capsule())
             }.buttonStyle(.plain)
         }.padding(.top, 8)
+    }
+
+    private var marksStrip: some View {
+        let combined = dayMarks + markQ.marks(for: app.dateKey)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button { showMarkEditor = true } label: {
+                    Label("标记场景", systemImage: "plus.circle.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(V5.accent)
+                        .padding(.horizontal, 11).padding(.vertical, 6)
+                        .background(V5.accentSoft, in: Capsule())
+                }.buttonStyle(.plain)
+                ForEach(combined) { mk in
+                    HStack(spacing: 4) {
+                        Image(systemName: MoloMeta.tagIcon(mk.tag)).font(.system(size: 10.5))
+                        Text(mk.title.isEmpty ? MoloMeta.tagLabel(mk.tag) : mk.title).lineLimit(1)
+                        Text(clock(mk.start_ms)).font(.system(size: 10.5).monospacedDigit()).opacity(0.75)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(mk.isExcluded ? V5.amber : V5.ink)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(mk.isExcluded ? V5.amberSoft : V5.card, in: Capsule())
+                    .overlay(Capsule().strokeBorder(V5.border, lineWidth: 0.6))
+                }
+            }
+        }
+    }
+
+    private func loadDayMarks() async {
+        if let resp = try? await MoloAPI.get("/v1/molo/marks?date=\(app.dateKey)", as: MoloMarksResp.self, timeout: 8),
+           let list = resp.marks {
+            dayMarks = list
+        } else {
+            dayMarks = []
+        }
     }
 
     func pick(_ d: Date) {

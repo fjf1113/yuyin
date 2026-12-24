@@ -37,7 +37,20 @@ struct RootView: View {
             if args.contains("-tour") { Task { for t in [1, 2, 3, 0] { try? await Task.sleep(nanoseconds: 3_400_000_000); withAnimation { app.tab = t } } } }   // 录演示用：每 3.4 秒换一栏，最后回到第一栏
             if let i = args.firstIndex(of: "-pair"), i + 1 < args.count { Task { notice = await link.pair(link: args[i + 1]); app.tab = 3 } }
         }
-        .onOpenURL { url in                                   // 点了配对链接：yuyin://pair?u=…&c=…
+        .onOpenURL { url in                                   // 配对链接 yuyin://pair?… 或复盘直达 molo://review/YYYY-MM-DD
+            if url.scheme?.lowercased() == "molo" {
+                let comps = url.pathComponents.filter { $0 != "/" }
+                let host = url.host?.lowercased() ?? ""
+                if host == "review" || host == "reviews" {
+                    if let d = comps.first, d.count == 10 { app.openReviewDate = d }
+                    app.tab = 2
+                    return
+                }
+                if host == "mark" || host == "marks" {
+                    app.tab = 0
+                    return
+                }
+            }
             Task { notice = await link.pair(link: url.absoluteString); app.tab = 3 }
         }
         .alert(notice ?? "", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) { Button("好") {} }

@@ -350,6 +350,7 @@ struct DeviceCenterView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     quick
+                    MoloSyncOverviewCard()
                     let bad = tiles.filter { $0.problem != nil }, good = tiles.filter { $0.problem == nil }
                     if !bad.isEmpty {
                         V5Section(title: String(localized: "要注意")).padding(.top, 6)

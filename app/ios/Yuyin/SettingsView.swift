@@ -13,6 +13,7 @@ struct SettingsView: View {
     @EnvironmentObject var pendant: Pendant
     @ObservedObject private var watch = WatchLink.shared
     @AppStorage("finish") private var finish = "white"
+    @AppStorage("pendantMode") private var pendantMode = "lanyard"
     @AppStorage("push_card") private var pushCard = true
     @AppStorage("push_dev") private var pushDev = true
     @StateObject private var obs = ObsModel()
@@ -46,6 +47,7 @@ struct SettingsView: View {
                 Section("采集与识别") {
                     NavigationLink(value: "src") { SettingRow(icon: "square.stack.3d.up.fill", color: V5.blue, title: "数据来源", value: String(localized: "\(sourcesOn) 项在记")) }
                     NavigationLink(value: "voice") { SettingRow(icon: "person.wave.2", color: V5.green, title: "我的声音", value: voiceText) }
+                    NavigationLink(value: "personas") { SettingRow(icon: "person.2.wave.2.fill", color: V5.accent, title: "人物画像与声纹", value: "伴侣 · 领导 · 同事") }
                     NavigationLink(value: "asr") { SettingRow(icon: "waveform", color: .purple, title: "转录引擎", value: link.engine == "fast" ? String(localized: "SenseVoice · 快") : String(localized: "Qwen3 · 更准")) }
                 }.listRowBackground(V5.card)
                 Section {
@@ -53,6 +55,15 @@ struct SettingsView: View {
                     NavigationLink(value: "home") { SettingRow(icon: "house.fill", color: .gray, title: "家里的电脑", value: link.summary.0, dot: [Color.green, .orange, .red][link.summary.1]) }
                     Toggle(isOn: $link.cellularOK) { SettingRow(icon: "antenna.radiowaves.left.and.right", color: .green, title: "用流量上传") }
                     NavigationLink(value: "keep") { SettingRow(icon: "archivebox.fill", color: .brown, title: "原始声音留多久", value: link.retainDays.map { String(localized: "\($0) 天") } ?? String(localized: "一直留着")) }
+                    VStack(alignment: .leading, spacing: 10) {
+                        SettingRow(icon: "cube.transparent", color: V5.accent, title: "吊坠佩戴形态", value: pendantMode == "magnetic" ? "磁吸" : pendantMode == "clip" ? "领夹" : "挂绳")
+                        Picker("佩戴形态", selection: $pendantMode) {
+                            Text("挂绳").tag("lanyard")
+                            Text("磁吸").tag("magnetic")
+                            Text("领夹").tag("clip")
+                        }
+                        .pickerStyle(.segmented)
+                    }.padding(.vertical, 4)
                     VStack(alignment: .leading, spacing: 10) {
                         SettingRow(icon: "paintbrush.fill", color: .cyan, title: "3D 吊坠外观", value: Self.finishes.first { $0.0 == finish }?.1 ?? "")
                         HStack(spacing: 0) {
@@ -80,6 +91,7 @@ struct SettingsView: View {
                     case "push": PushView()
                     case "ai": FocusRulesView()
                     case "voice": VoiceView()
+                    case "personas": MoloPersonasView()
                     case "asr": EngineView()
                     case "home": ServiceView()
                     case "keep": KeepView()

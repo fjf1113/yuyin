@@ -35,6 +35,12 @@ final class SummaryModel: ObservableObject {
 }
 
 struct SummaryV5View: View {
+    var body: some View {
+        MoloReviewsView()
+    }
+}
+
+struct LegacySummaryV5View: View {
     @StateObject private var m = SummaryModel()
     @AppStorage("xrayMode") private var xray = false
     @State private var tab = 0                      // 0 近 2 天 · 1 收藏
@@ -284,7 +290,7 @@ struct SparkSheet: View {
                 }
                 Text(sp.title).font(.system(size: 18, weight: .bold)).foregroundStyle(V5.ink).fixedSize(horizontal: false, vertical: true)
                 Text("「\(sp.quote)」").font(.system(size: 15)).foregroundStyle(V5.ink.opacity(0.85)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "\(SummaryV5View.sourceLabel(sp)) · \(sp.when ?? "")").font(.system(size: 12)).foregroundStyle(V5.faint)
+                Text(verbatim: "\(LegacySummaryV5View.sourceLabel(sp)) · \(sp.when ?? "")").font(.system(size: 12)).foregroundStyle(V5.faint)
                 HStack(spacing: 10) {
                     if let t = sp.t_ms, let d = sp.dur_ms, d > 0 {
                         Button { player.toggle(id: sp.id, a: t, b: t + d) } label: {

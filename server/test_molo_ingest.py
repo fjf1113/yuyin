@@ -1361,5 +1361,501 @@ asyncio.run(main())
 
         asyncio.run(run())
 
+    def test_phase1b_interval_readiness_clock_skew_failed_isolation_and_multidevice(self):
+        """Phase 1B: clock skew/jump, provisional_tail, track separation, failed chunk isolation, multi-device intersection, coverage invalidation."""
+        async def run():
+            now_ms = int(time.time() * 1000)
+            from_ms = now_ms - 3600_000
+            to_ms = now_ms - 60_000  # 60s before now -> satisfies min(obs, rep) >= to + 35s
+
+            async def ok_tag(_h, _p):
+                return {"speech": 0.9, "music": 0.0, "top": "Speech", "db": -25.0}
+
+            async def ok_tr(_h, _s, trust=False):
+                return [{"start": 0.0, "end": 2.0, "text": "工作句子", "who": "me"}]
+
+            srv = make_fake_srv(self.tmp, lambda s, e, t, p: ([], False, None), ok_tag, ok_tr)
+            mgr = molo_ingest.AsyncIngestManager(srv)
+            body = pack_frames([b"\xaa" * 20] * 1000)
+            try:
+                # 1a. Extreme future clock skew > 30s -> 400 clock_skew_rejected (never poisons latest_observed_ms!)
+                r_fut = await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep1", "status_seq": 1,
+                        "observed_ms": now_ms + 90_000, "pending_chunks": 0, "pending_ms": 0,
+                        "recording_state": "recording", "pendant_link": "connected",
+                    }).encode())
+                )
+                self.assertEqual(r_fut.status, 400)
+                # 1b. Backward clock skew (-45s) -> accepted with clock_untrusted flag & hard blocks readiness!
+                r_skew = await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep1", "status_seq": 1,
+                        "observed_ms": now_ms - 45_000, "pending_chunks": 0, "pending_ms": 0,
+                        "recording_state": "recording", "pendant_link": "connected",
+                    }).encode())
+                )
+                self.assertEqual(r_skew.status, 200)
+                rd_skew = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_skew["audio_ready"])
+                self.assertIn("phone_clock_untrusted", rd_skew["blocking_reasons"])
+
+                # R04: +20s offset jump MUST NOT advance latest_observed_ms!
+                await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep_j", "status_seq": 1,
+                        "observed_ms": now_ms - 5000, "pending_chunks": 0, "pending_ms": 0,
+                        "recording_state": "recording", "pendant_link": "connected",
+                    }).encode())
+                )
+                prev_latest = mgr.conn.execute("select latest_observed_ms from client_sync_status where device='iphone-a'").fetchone()[0]
+                await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep_j", "status_seq": 2,
+                        "observed_ms": now_ms + 18_000, "pending_chunks": 0, "pending_ms": 0,
+                        "recording_state": "recording", "pendant_link": "connected",
+                    }).encode())
+                )
+                after_latest = mgr.conn.execute("select latest_observed_ms from client_sync_status where device='iphone-a'").fetchone()[0]
+                self.assertEqual(after_latest, prev_latest, "R04 failed: +20s jump advanced latest_observed_ms!")
+                rd_jump = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_jump["audio_ready"])
+                self.assertIn("phone_clock_untrusted", rd_jump["blocking_reasons"])
+
+                # R01 & R02: No post-interval chunk -> rejected without fallback AND rejected with fallback when sentences==0!
+                await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep2", "status_seq": 1,
+                        "observed_ms": now_ms - 1000, "pending_chunks": 0, "pending_ms": 0,
+                        "recording_state": "disconnected", "pendant_link": "off", "track_pending": 0,
+                    }).encode())
+                )
+                rd_no_post = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False, hard_fallback=False)
+                self.assertFalse(rd_no_post["audio_ready"], "R01 failed: allowed without post-chunk or fallback!")
+                self.assertIn("phone_tail_uncertain", rd_no_post["blocking_reasons"])
+                rd_fb_zero = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False, hard_fallback=True)
+                self.assertFalse(rd_fb_zero["audio_ready"], "R02 failed: allowed with hard_fallback=True but 0 sentences!")
+
+                # R03: Progress header MUST NOT mutate authoritative full_pending_chunks or readiness!
+                await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep2", "status_seq": 2,
+                        "observed_ms": now_ms - 900, "pending_chunks": 1, "pending_ms": 10000,
+                        "oldest_pending_start_ms": from_ms + 1000,
+                        "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                    }).encode())
+                )
+                await mgr.handle_post_chunk(
+                    FakeRequest(
+                        {"device": "iphone-a", "start_ms": str(to_ms + 1000), "final": "1"},
+                        body,
+                        headers={
+                            "X-Molo-Status-Epoch": "ep2", "X-Molo-Status-Seq": "5",
+                            "X-Molo-Observed-Ms": str(now_ms - 500), "X-Molo-Pending-Chunks": "0",
+                            "X-Molo-Pending-Ms": "0",
+                        },
+                    )
+                )
+                while await mgr.process_one({"http": None}):
+                    pass
+                rd_prog_iso = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_prog_iso["audio_ready"], "R03 failed: progress header bypassed full heartbeat pending_chunks!")
+
+                # 2. Valid fresh heartbeat with pendant_link='off' & track_pending=2 + chunk >= to_ms
+                r_ok = await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep2", "status_seq": 6,
+                        "observed_ms": now_ms - 400, "pending_chunks": 0, "pending_ms": 0,
+                        "recording_state": "disconnected", "pendant_link": "off", "track_pending": 2,
+                    }).encode())
+                )
+                self.assertEqual(r_ok.status, 200)
+                rd_track = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertTrue(rd_track["audio_ready"])
+                self.assertFalse(rd_track["track_ready"])
+                self.assertEqual(rd_track["classification_quality"], "provisional")
+                self.assertEqual(rd_track["tail_confidence"], "provisional_tail")
+                # schema_version==1 MUST NOT write client_confirmed_coverage!
+                cov_cnt = mgr.conn.execute("select count(*) from client_confirmed_coverage where covered_until_ms > 0").fetchone()[0]
+                self.assertEqual(cov_cnt, 0)
+
+                # 3. pending_chunks > 0 without oldest_pending_start_ms -> phone_status_inconsistent
+                await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep2", "status_seq": 7,
+                        "observed_ms": now_ms - 300, "pending_chunks": 3, "pending_ms": 30000,
+                        "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                    }).encode())
+                )
+                rd_inc = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_inc["audio_ready"])
+                self.assertIn("phone_status_inconsistent", rd_inc["blocking_reasons"])
+
+                # Restore iphone-a clean & track_pending=0
+                await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-a", "status_epoch": "ep2", "status_seq": 8,
+                        "observed_ms": now_ms - 200, "pending_chunks": 0, "pending_ms": 0,
+                        "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                    }).encode())
+                )
+                rd_clean = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertTrue(rd_clean["interval_ready"])
+
+                # 4. Multi-device intersection: adding offline iphone-b blocks overall readiness!
+                await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-b", "status_epoch": "eb1", "status_seq": 1,
+                        "observed_ms": now_ms - 500, "pending_chunks": 5, "pending_ms": 50000,
+                        "oldest_pending_start_ms": from_ms + 1000,
+                        "recording_state": "recording", "pendant_link": "connected",
+                    }).encode())
+                )
+                rd_multi = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_multi["audio_ready"])
+                # Explicit device filter still succeeds for iphone-a
+                rd_only_a = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False, device="iphone-a")
+                self.assertTrue(rd_only_a["audio_ready"])
+
+                # 5. P0-03: Uncommitted _session_owned_spans overlapping [from_ms, to_ms) blocks mac_ready!
+                mgr._session_owned_spans["iphone-a"] = [(from_ms + 5000, 0, 160000)]
+                rd_span = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False, device="iphone-a")
+                self.assertFalse(rd_span["mac_ready"])
+                self.assertTrue(rd_span["in_flight_session_overlap"])
+                mgr._session_owned_spans.pop("iphone-a", None)
+
+                # 6. P1-05: Historical failed chunk yesterday does NOT block today's finalizable_until_ms!
+                hist_ts = from_ms - 86_400_000
+                mgr.conn.execute(
+                    "insert into chunk_queue(device,start_ms,end_ms,frames,lost,bytes,final,sha256,committed_samples,replaying,enqueued_ms,state,attempts,next_retry_ms,last_error) "
+                    "values('iphone-a', ?, ?, 1000, 0, 100, 1, 'abc', 0, 0, ?, 'failed', 5, 0, 'corrupt')",
+                    (hist_ts, hist_ts + 10000, hist_ts),
+                )
+                self.assertTrue(mgr.has_failed_overlap(hist_ts - 5000, hist_ts + 15000, "iphone-a"))
+                self.assertFalse(mgr.has_failed_overlap(from_ms, to_ms, "iphone-a"))
+                self.assertIsNone(mgr.finalizable_until_ms("iphone-a"))
+
+                # 7. P1-04: Late chunk arrival invalidates client_confirmed_coverage!
+                mgr.conn.execute(
+                    "insert into client_confirmed_coverage(device, day_str, candidate_to_ms, c1_epoch, c1_seq, c1_reported_ms, covered_until_ms, invalidation_ver, updated_ms) "
+                    "values('iphone-a', '2026-12-22', ?, 'e1', 1, ?, ?, 0, ?)",
+                    (to_ms, now_ms, to_ms, now_ms),
+                )
+                await mgr.handle_post_chunk(FakeRequest({"device": "iphone-a", "start_ms": str(from_ms + 2000), "final": "1"}, body))
+                cov_row = mgr.conn.execute(
+                    "select covered_until_ms, candidate_to_ms, c1_epoch, invalidation_ver from client_confirmed_coverage where device='iphone-a'"
+                ).fetchone()
+                self.assertEqual(cov_row[0], from_ms + 2000)
+                self.assertEqual(cov_row[1], from_ms + 2000)
+                self.assertEqual(cov_row[2], "")
+                self.assertEqual(cov_row[3], 1)
+            finally:
+                mgr.close()
+                srv.db.close()
+
+        asyncio.run(run())
+
+    def test_phase1b_auth_matrix_device_binding_and_review_api_guard(self):
+        """Phase 1B P0-10: Capture/readonly_agent role enforcement, explicit bind-device, 403 matrix."""
+        code = r"""
+import asyncio, json, os, sys, tempfile
+tmp = tempfile.mkdtemp(prefix="yuyin_p1b_auth_")
+diy_tmp = tempfile.mkdtemp(prefix="molo_diy_p1b_")
+os.makedirs(os.path.join(diy_tmp, "scripts"), exist_ok=True)
+os.makedirs(os.path.join(diy_tmp, "state"), exist_ok=True)
+os.makedirs(os.path.join(diy_tmp, "output"), exist_ok=True)
+os.environ["YUYIN_DATA"] = tmp
+os.environ["MOLO_DIY_DIR"] = diy_tmp
+import shutil
+for fn in ("molo_state.py", "molo_llm.py", "molo_reminders.py", "review_engine.py", "config.example.json"):
+    shutil.copyfile(os.path.join("/Users/fengjianfa/Documents/yuyin-diy/scripts", fn), os.path.join(diy_tmp, "scripts", fn))
+sys.path.insert(0, "/Users/fengjianfa/Projects/yuyin/server")
+import yuyin_server as ys
+import molo_review_api
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+async def main():
+    # Insert 2 paired tokens: one capture (unbound initially), one readonly_agent
+    import hashlib
+    cap_tok = "tok-capture-111"
+    ro_tok = "tok-readonly-222"
+    cap_hash = hashlib.sha256(cap_tok.encode()).hexdigest()
+    ro_hash = hashlib.sha256(ro_tok.encode()).hexdigest()
+    cur1 = ys.db.execute("insert into devices(name, token_hash, created_ms, role, bound_client_device) values(?,?,?,?,?)",
+                         ("iPhone", cap_hash, 1000, "capture", None))
+    cap_id = cur1.lastrowid
+    ys.db.execute("insert into devices(name, token_hash, created_ms, role, bound_client_device) values(?,?,?,?,?)",
+                  ("ReviewAgent", ro_hash, 1000, "readonly_agent", None))
+    ys.db.commit()
+    ys.load_devices()
+
+    app = web.Application(middlewares=[ys.guard])
+    app.add_routes([
+        web.post("/v1/chunks", ys.post_chunk),
+        web.post("/v1/molo/client_status", ys.post_molo_client_status),
+        web.get("/v1/molo/readiness", ys.get_molo_readiness),
+        web.get("/v1/molo/reviews", molo_review_api.handle_list_reviews),
+        web.get("/v1/molo/playbooks", molo_review_api.handle_get_playbooks),
+        web.post("/v1/molo/todos/action", molo_review_api.handle_todo_action),
+        web.post("/v1/devices/bind", ys.post_bind_device),
+        web.get("/v1/audio", lambda _r: web.json_response({"ok": True})),
+        web.get("/v1/export", lambda _r: web.json_response({"ok": True})),
+        web.get("/v1/hr", lambda _r: web.json_response({"ok": True})),
+    ])
+    t0 = 1700001000000
+    async with TestClient(TestServer(app)) as cli:
+        # 1. Unbound capture token -> 403 on chunks, client_status, readiness, reviews
+        r1 = await cli.post(f"/v1/chunks?device=iphone-a&start_ms={t0}", headers={"Authorization": f"Bearer {cap_tok}"}, data=b"")
+        assert r1.status == 403, f"unbound capture chunks expected 403, got {r1.status}"
+        r2 = await cli.get(f"/v1/molo/readiness?from={t0}&to={t0+60000}", headers={"Authorization": f"Bearer {cap_tok}"})
+        assert r2.status == 403, f"unbound capture readiness expected 403, got {r2.status}"
+        r3 = await cli.get("/v1/molo/reviews", headers={"Authorization": f"Bearer {cap_tok}"})
+        assert r3.status == 403, f"capture reviews expected 403, got {r3.status}"
+
+        # 2. readonly_agent token -> 200 on readiness, 403 on chunks & reviews & actions
+        r4 = await cli.get(f"/v1/molo/readiness?from={t0}&to={t0+60000}", headers={"Authorization": f"Bearer {ro_tok}"})
+        assert r4.status == 200, f"readonly readiness expected 200, got {r4.status}"
+        r5 = await cli.post(f"/v1/chunks?device=iphone-a&start_ms={t0}", headers={"Authorization": f"Bearer {ro_tok}"}, data=b"")
+        assert r5.status == 403, f"readonly chunks expected 403, got {r5.status}"
+        r6 = await cli.get("/v1/molo/reviews", headers={"Authorization": f"Bearer {ro_tok}"})
+        assert r6.status == 403, f"readonly reviews expected 403, got {r6.status}"
+        r7 = await cli.post("/v1/molo/todos/action", headers={"Authorization": f"Bearer {ro_tok}"}, json={"todo_id": "td-1", "action": "promote", "version": 1, "idempotency_key": "k123456"})
+        assert r7.status == 403, f"readonly todo action expected 403, got {r7.status}"
+        # R05: readonly_agent MUST be rejected (403) on ALL GET routes outside the 5-route whitelist!
+        for extra_path in ("/v1/audio", "/v1/export", "/v1/hr"):
+            rx = await cli.get(extra_path, headers={"Authorization": f"Bearer {ro_tok}"})
+            assert rx.status == 403, f"R05 failed: readonly_agent accessed {extra_path} with {rx.status}"
+
+        # 3. Non-master cannot bind-device (yuyin MASTER_ONLY rejects with 401/403)
+        r8 = await cli.post("/v1/devices/bind", headers={"Authorization": f"Bearer {cap_tok}"}, json={"device_token_id": cap_id, "role": "capture", "client_device": "iphone-a"})
+        assert r8.status in (401, 403), f"non-master bind expected 401/403, got {r8.status}"
+
+        # 4. Master binds dev-cap -> iphone-a
+        r9 = await cli.post("/v1/devices/bind", headers={"Authorization": f"Bearer {ys.TOKEN}"}, json={"device_token_id": cap_id, "role": "capture", "client_device": "iphone-a"})
+        assert r9.status == 200, f"master bind expected 200, got {r9.status}"
+
+        # Bound capture token succeeds on iphone-a client_status, blocked on iphone-b
+        r10 = await cli.post("/v1/molo/client_status", headers={"Authorization": f"Bearer {cap_tok}"}, json={
+            "schema_version": 1, "device": "iphone-a", "status_epoch": "e1", "status_seq": 1,
+            "observed_ms": t0, "pending_chunks": 0, "pending_ms": 0,
+            "recording_state": "recording", "pendant_link": "connected",
+        })
+        assert r10.status == 200, f"bound iphone-a status expected 200, got {r10.status}"
+        r11 = await cli.post("/v1/molo/client_status", headers={"Authorization": f"Bearer {cap_tok}"}, json={
+            "schema_version": 1, "device": "iphone-b", "status_epoch": "e1", "status_seq": 1,
+            "observed_ms": t0, "pending_chunks": 0, "pending_ms": 0,
+            "recording_state": "recording", "pendant_link": "connected",
+        })
+        assert r11.status == 403, f"cross-device iphone-b status expected 403, got {r11.status}"
+
+        # 5. Master can read /v1/molo/reviews & /v1/molo/playbooks
+        r12 = await cli.get("/v1/molo/reviews", headers={"Authorization": f"Bearer {ys.TOKEN}"})
+        assert r12.status == 200, f"master reviews expected 200, got {r12.status}"
+        r13 = await cli.get("/v1/molo/playbooks", headers={"Authorization": f"Bearer {ys.TOKEN}"})
+        assert r13.status == 200, f"master playbooks expected 200, got {r13.status}"
+
+        # 6. P2-03: 4301-digit query param -> 400 (NEVER ValueError 500!)
+        r_big = await cli.get(f"/v1/molo/readiness?from={'9'*4301}&to={t0+60000}", headers={"Authorization": f"Bearer {ro_tok}"})
+        assert r_big.status == 400, f"P2-03 failed: expected 400, got {r_big.status}"
+
+        # 7. P0-01: Client cannot spoof mismatched date_str against [from, to) via HTTP -> 400 date_interval_mismatch!
+        r_fb = await cli.get(
+            f"/v1/molo/readiness?from={t0}&to={t0+60000}&stage=work_base&date=2099-01-01&hard_fallback=1",
+            headers={"Authorization": f"Bearer {ro_tok}"},
+        )
+        assert r_fb.status == 400, f"P0-01 failed: mismatched date expected 400, got {r_fb.status}"
+    print("ALL_P1B_AUTH_OK")
+
+asyncio.run(main())
+"""
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("ALL_P1B_AUTH_OK", proc.stdout)
+
+    def test_round2_cross_epoch_progress_clock_watermark_schema_and_bounded_timeout(self) -> None:
+        """Round 2 Codex fault-injection regressions: P0-01 schema!=1, P0-02 cross-epoch progress, P1-01 clock watermark, P2-02 504 inflight release."""
+        import datetime
+        import threading
+        import molo_review_api
+
+        async def run():
+            now_ms = int(time.time() * 1000)
+            from_ms = now_ms - 600_000
+            to_ms = now_ms - 120_000
+
+            async def ok_tag(_h, _p):
+                return {"speech": 0.9, "music": 0.0, "top": "Speech", "db": -25.0}
+
+            async def ok_tr(_h, _s, trust=False):
+                return [{"start": 0.0, "end": 2.0, "text": "工作句子", "who": "me"}]
+
+            srv = make_fake_srv(self.tmp, lambda s, e, t, p: ([], False, None), ok_tag, ok_tr)
+            mgr = molo_ingest.AsyncIngestManager(srv)
+            body = pack_frames([b"\xaa" * 20] * 1000)
+            try:
+                await mgr.handle_post_chunk(FakeRequest({"device": "iphone-a", "start_ms": str(to_ms + 1000), "final": "1"}, body))
+                while await mgr.process_one({"http": None}):
+                    pass
+
+                # 1. P0-02: Full heartbeat A(seq=1, pending=0) -> Progress header B(seq=1, pending=2) -> Late Full A(seq=2, pending=0) MUST STAY BLOCKED!
+                await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epA", "status_seq": 1,
+                    "observed_ms": now_ms - 4000, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                rd1 = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertTrue(rd1["audio_ready"])
+
+                # New epoch B progress header with pending=2
+                await mgr.handle_post_chunk(FakeRequest(
+                    {"device": "iphone-a", "start_ms": str(to_ms + 2000), "final": "1"}, body,
+                    headers={
+                        "X-Molo-Status-Epoch": "epB", "X-Molo-Status-Seq": "1",
+                        "X-Molo-Observed-Ms": str(now_ms - 3000), "X-Molo-Pending-Chunks": "2",
+                        "X-Molo-Pending-Ms": "20000",
+                    },
+                ))
+                while await mgr.process_one({"http": None}):
+                    pass
+                rd2 = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd2["audio_ready"])
+                self.assertIn("phone_progress_epoch_mismatch", rd2["blocking_reasons"])
+
+                # Late old-epoch A full heartbeat seq=2 MUST NOT erase epB pending state!
+                await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epA", "status_seq": 2,
+                    "observed_ms": now_ms - 2500, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                rd3 = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd3["audio_ready"], "P0-02 failed: late old-epoch A heartbeat cleared epB progress mismatch!")
+                self.assertIn("phone_progress_epoch_mismatch", rd3["blocking_reasons"])
+
+                # Trusted epB full heartbeat cleanly retires epA and unblocks!
+                await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epB", "status_seq": 2,
+                    "observed_ms": now_ms - 2000, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                rd4 = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertTrue(rd4["audio_ready"])
+
+                # 2. P1-01: +20s jumped progress header + cross-epoch +20s jump MUST NOT advance latest_observed_ms!
+                prev_latest = mgr.conn.execute("select latest_observed_ms from client_sync_status where device='iphone-a'").fetchone()[0]
+                await mgr.handle_post_chunk(FakeRequest(
+                    {"device": "iphone-a", "start_ms": str(to_ms + 3000), "final": "1"}, body,
+                    headers={
+                        "X-Molo-Status-Epoch": "epB", "X-Molo-Status-Seq": "3",
+                        "X-Molo-Observed-Ms": str(now_ms + 18_000), "X-Molo-Pending-Chunks": "0", "X-Molo-Pending-Ms": "0",
+                    },
+                ))
+                # Cross-epoch +20s jump on full heartbeat -> flagged untrusted, latest_observed_ms NOT advanced!
+                r_jmp = await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epC", "status_seq": 1,
+                    "observed_ms": now_ms + 18_000, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                after_latest = mgr.conn.execute("select latest_observed_ms from client_sync_status where device='iphone-a'").fetchone()[0]
+                self.assertEqual(after_latest, prev_latest, "P1-01 failed: jumped progress/cross-epoch heartbeat advanced trusted watermark!")
+                rd_jmp = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_jmp["audio_ready"])
+                self.assertIn("phone_clock_untrusted", rd_jmp["blocking_reasons"])
+
+                # 3. P0-01: Unsupported schema_version=2 MUST block readiness!
+                await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 2, "device": "iphone-a", "status_epoch": "epD", "status_seq": 1,
+                    "observed_ms": now_ms - 500, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                rd_s2 = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_s2["audio_ready"], "P0-01 failed: unsupported schema_version=2 allowed!")
+                self.assertIn("phone_status_unsupported_schema", rd_s2["blocking_reasons"])
+
+                # 4. P2-02: _run_bounded MUST keep inflight count > 0 after 504 until worker thread actually finishes!
+                gate_ev = threading.Event()
+                started_ev = threading.Event()
+
+                def slow_job():
+                    started_ev.set()
+                    gate_ev.wait(timeout=3.0)
+                    return 200, {"ok": True}
+
+                sc, body_to = await molo_review_api._run_bounded("read", slow_job, timeout_sec=0.05)
+                self.assertEqual(sc, 504)
+                started_ev.wait(timeout=1.0)
+                self.assertGreaterEqual(molo_review_api._READ_INFLIGHT, 1, "P2-02 failed: inflight released before worker exited!")
+                gate_ev.set()
+                await asyncio.sleep(0.1)
+                self.assertEqual(molo_review_api._READ_INFLIGHT, 0)
+
+                # 5. Round 3 P0-01: Spoofing historical date for current-day interval MUST NOT enable fallback; evening fallback is 22:20!
+                cur_d = datetime.datetime.fromtimestamp(now_ms / 1000).astimezone()
+                ev_2225 = cur_d.replace(hour=22, minute=25, second=0, microsecond=0)
+                ev_from = int(cur_d.replace(hour=18, minute=0, second=0, microsecond=0).timestamp() * 1000)
+                ev_to = int(cur_d.replace(hour=22, minute=20, second=0, microsecond=0).timestamp() * 1000)
+                self.assertTrue(
+                    molo_ingest.AsyncIngestManager._server_hard_fallback_eligible(
+                        "evening_base", cur_d.date().isoformat(), ev_from, ev_to, int(ev_2225.timestamp() * 1000)
+                    ),
+                    "P0-01 failed: evening_base fallback should be eligible at 22:25!",
+                )
+                self.assertFalse(
+                    molo_ingest.AsyncIngestManager._server_hard_fallback_eligible(
+                        "work_base", "2020-01-01", ev_from, ev_to, int(ev_2225.timestamp() * 1000)
+                    ),
+                    "P0-01 failed: spoofed historical date_str allowed fallback on current-day interval!",
+                )
+
+                # 6. Round 3 P0-02: B progress header followed by late OLDER A progress header MUST STAY BLOCKED!
+                await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epR3A", "status_seq": 1,
+                    "observed_ms": now_ms - 400, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                self.assertTrue(mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)["audio_ready"])
+                await mgr.handle_post_chunk(FakeRequest(
+                    {"device": "iphone-a", "start_ms": str(to_ms + 4000), "final": "1"}, body,
+                    headers={
+                        "X-Molo-Status-Epoch": "epR3B", "X-Molo-Status-Seq": "1",
+                        "X-Molo-Observed-Ms": str(now_ms - 300), "X-Molo-Pending-Chunks": "2", "X-Molo-Pending-Ms": "20000",
+                    },
+                ))
+                # Late older epR3A progress header arrives -> MUST NOT overwrite epR3B!
+                await mgr.handle_post_chunk(FakeRequest(
+                    {"device": "iphone-a", "start_ms": str(to_ms + 4500), "final": "1"}, body,
+                    headers={
+                        "X-Molo-Status-Epoch": "epR3A", "X-Molo-Status-Seq": "9",
+                        "X-Molo-Observed-Ms": str(now_ms - 350), "X-Molo-Pending-Chunks": "0", "X-Molo-Pending-Ms": "0",
+                    },
+                ))
+                while await mgr.process_one({"http": None}):
+                    pass
+                rd_p02 = mgr.get_interval_readiness(from_ms, to_ms, asr_ok=True, rebuild_running=False)
+                self.assertFalse(rd_p02["audio_ready"], "Round 3 P0-02 failed: late A progress header cleared B mismatch!")
+                self.assertIn("phone_progress_epoch_mismatch", rd_p02["blocking_reasons"])
+
+                # 7. Round 3 P1-01: Untrusted +20s epoch MUST NOT retire trusted epR3B!
+                await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epR3B", "status_seq": 2,
+                    "observed_ms": now_ms - 200, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epR3Bad", "status_seq": 1,
+                    "observed_ms": now_ms + 19_000, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                r_resume = await mgr.handle_post_client_status(FakeRequest({}, json.dumps({
+                    "schema_version": 1, "device": "iphone-a", "status_epoch": "epR3B", "status_seq": 3,
+                    "observed_ms": now_ms - 100, "pending_chunks": 0, "pending_ms": 0,
+                    "recording_state": "recording", "pendant_link": "connected", "track_pending": 0,
+                }).encode()))
+                self.assertFalse(json.loads(r_resume.text)["stale"], "Round 3 P1-01 failed: untrusted epoch retired trusted epR3B!")
+            finally:
+                srv.db.close()
+
+        asyncio.run(run())
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -138,6 +138,18 @@ db.executescript("""
 create table if not exists devices(id integer primary key, name text, token_hash text unique, created_ms integer, last_ms integer, revoked integer default 0);
 create table if not exists pair_codes(code text primary key, expires_ms integer, used integer default 0);
 """)
+for dcol in ("role text not null default 'capture'", "bound_client_device text"):
+    try:
+        db.execute(f"alter table devices add column {dcol}")
+    except sqlite3.OperationalError:
+        pass
+try:
+    db.execute(
+        "create unique index if not exists idx_devices_active_bound "
+        "on devices(bound_client_device) where role='capture' and revoked=0 and bound_client_device is not null"
+    )
+except sqlite3.OperationalError:
+    pass
 db.commit()
 
 # 轨迹和心率各有自己的表（0.5 起）。老的 ctx 表不再写，里面的数据启动时抄一份过来，原表留着当备份。
@@ -219,9 +231,15 @@ def save_config(cfg):
 
 
 DEVICES = {}                                          # 每台手机自己那把钥匙的指纹 → 手机编号（钥匙本身不存）
+DEVICES_META = {}                                     # 指纹 → {"id", "role", "bound_client_device"}
 def load_devices():
     DEVICES.clear()
-    DEVICES.update({h: i for i, h in db.execute("select id, token_hash from devices where revoked=0").fetchall()})
+    DEVICES_META.clear()
+    for i, h, role, bound in db.execute(
+        "select id, token_hash, coalesce(role, 'capture'), bound_client_device from devices where revoked=0"
+    ).fetchall():
+        DEVICES[h] = i
+        DEVICES_META[h] = {"id": i, "role": role or "capture", "bound_client_device": bound}
 load_devices()
 
 
@@ -332,9 +350,12 @@ async def refresh_me(http):
 
 
 def who_of(g):
-    """asr 说的说话人 → me / other / None（没教过我的声音、或这段太短听不出）。"""
-    if g.get("speaker") == ME:
+    """asr 说的说话人 → me / <speaker_id> / other / None（支持多声纹与向后兼容）。"""
+    sp = g.get("speaker")
+    if sp == ME:
         return "me"
+    if sp and isinstance(sp, str) and sp != "other":
+        return sp
     return "other" if STATE["me"] and g.get("score") is not None else None
 
 
@@ -344,7 +365,7 @@ async def transcribe(http, samples: np.ndarray, trust=False):
     head = {"Content-Type": "application/octet-stream"}
     try:
         engine = "fast" if app_config().get("engine") == "fast" else "auto"
-        async with http.post(f"{ASR}/v1/transcribe?sr={RATE}&speakers=1&who={ME}&engine={engine}" + ("&trust=1" if trust else ""), data=pcm, headers=head) as r:
+        async with http.post(f"{ASR}/v1/transcribe?sr={RATE}&speakers=1&engine={engine}" + ("&trust=1" if trust else ""), data=pcm, headers=head) as r:
             if r.status == 200:
                 o = await r.json()
                 return o.get("segments") or [{**o, "start": 0, "end": o.get("duration", 0)}]
@@ -488,6 +509,29 @@ def note_fail(ip, what):
 
 TOO_MANY = lambda: web.json_response({"error": "too many attempts"}, status=429, headers={"Retry-After": str(FAIL_WINDOW)})
 MASTER_ONLY = ("/v1/pair/new", "/v1/devices")
+MOLO_ADMIN_OR_MASTER_ONLY = frozenset({
+    "/v1/molo/reviews",
+    "/v1/molo/review",
+    "/v1/molo/reviews/rerun",
+    "/v1/molo/jobs",
+    "/v1/molo/playbooks",
+    "/v1/molo/playbooks/action",
+    "/v1/molo/todos/action",
+    "/v1/molo/marks",
+    "/v1/molo/marks/delete",
+    "/v1/molo/speakers",
+    "/v1/molo/speakers/delete",
+    "/v1/molo/speakers/enroll",
+    "/v1/molo/periodic",
+    "/v1/molo/periodic/generate",
+})
+READONLY_AGENT_ALLOWED = frozenset({
+    ("GET", "/v1/day"),
+    ("GET", "/v1/track"),
+    ("GET", "/v1/overview"),
+    ("GET", "/v1/status"),
+    ("GET", "/v1/molo/readiness"),
+})
 
 
 @web.middleware
@@ -505,15 +549,41 @@ async def guard(req, handler):
             allowed = (req.method, req.path) in ADMIN_API or (req.method == "DELETE" and req.path.startswith("/v1/labels/"))
             if allowed and admin_session(req) and (req.method == "GET" or req.headers.get("X-Yuyin") == "1"):
                 req["admin"] = True
+                req["principal_role"] = "admin"
+                req["principal_bound_device"] = None
                 return await handler(req)
             return web.json_response({"error": "unauthorized"}, status=401)
         master = hmac.compare_digest(got.encode(), f"Bearer {TOKEN}".encode())
-        dev = None if master or not got.startswith("Bearer ") else DEVICES.get(hashlib.sha256(got[7:].encode()).hexdigest())
+        tok_hash = hashlib.sha256(got[7:].encode()).hexdigest() if (not master and got.startswith("Bearer ")) else ""
+        meta = DEVICES_META.get(tok_hash) if tok_hash else None
+        dev = meta["id"] if meta else None
         if not master and (dev is None or req.path.startswith(MASTER_ONLY)):
             note_fail(ip, f"钥匙不对：{req.method} {req.path}")
             return web.json_response({"error": "unauthorized"}, status=401)
         FAILS.pop(ip, None)
         req["device_id"] = dev
+        if master:
+            req["principal_role"] = "master"
+            req["principal_bound_device"] = None
+        else:
+            role = str(meta["role"] or "")
+            bound = meta["bound_client_device"]
+            req["principal_role"] = role
+            req["principal_bound_device"] = bound
+            if role not in ("capture", "readonly_agent"):
+                return web.json_response({"error": "invalid_principal_role"}, status=403)
+            if req.path in MOLO_ADMIN_OR_MASTER_ONLY:
+                # 隐私边界：仅允许本机 Master、密码登录的网页 Admin、以及明确绑定设备 ID 的主人 iPhone (capture) 访问；严禁 readonly_agent 或未绑定设备访问
+                if not (role == "capture" and bool(bound)):
+                    return web.json_response({"error": "forbidden_requires_admin_or_master"}, status=403)
+            if role == "readonly_agent":
+                if (req.method, req.path) not in READONLY_AGENT_ALLOWED:
+                    return web.json_response({"error": "readonly_agent_forbidden"}, status=403)
+            elif role == "capture":
+                if req.path == "/v1/molo/readiness" and not bound:
+                    return web.json_response({"error": "device_binding_required"}, status=403)
+                if req.method == "DELETE" and req.path == "/v1/voice":
+                    return web.json_response({"error": "forbidden_requires_admin_or_master"}, status=403)
         return await handler(req)
     except Exception:
         if db.in_transaction:
@@ -525,7 +595,12 @@ async def guard(req, handler):
 ADMIN_OPEN = ("/admin", "/admin/", "/admin/app.js", "/admin/app.css", "/admin/login", "/admin/logout", "/admin/me")
 ADMIN_API = {("GET", "/v1/day"), ("GET", "/v1/days"), ("GET", "/v1/audio"), ("GET", "/v1/status"), ("GET", "/v1/track"), ("GET", "/v1/hr"),
              ("GET", "/v1/overview"), ("GET", "/v1/labels"), ("POST", "/v1/labels"), ("GET", "/v1/export"),
-             ("GET", "/v1/block"), ("POST", "/v1/checks"), ("POST", "/v1/lab"), ("GET", "/v1/suggest"), ("GET", "/v1/scenes"), ("GET", "/v1/summary"), ("GET", "/v1/cards"), ("GET", "/v1/scene"), ("POST", "/v1/teach")}
+             ("GET", "/v1/block"), ("POST", "/v1/checks"), ("POST", "/v1/lab"), ("GET", "/v1/suggest"), ("GET", "/v1/scenes"), ("GET", "/v1/summary"), ("GET", "/v1/cards"), ("GET", "/v1/scene"), ("POST", "/v1/teach"),
+             ("GET", "/v1/molo/readiness"), ("GET", "/v1/molo/reviews"), ("GET", "/v1/molo/review"), ("POST", "/v1/molo/reviews/rerun"),
+             ("GET", "/v1/molo/jobs"), ("GET", "/v1/molo/playbooks"), ("POST", "/v1/molo/playbooks/action"), ("POST", "/v1/molo/todos/action"),
+             ("GET", "/v1/molo/marks"), ("POST", "/v1/molo/marks"), ("POST", "/v1/molo/marks/delete"),
+             ("GET", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers/delete"), ("POST", "/v1/molo/speakers/enroll"),
+             ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate")}
 ADMIN_HEADERS = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
                  "X-Robots-Tag": "noindex", "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'"}
 
@@ -748,11 +823,15 @@ async def get_overview(req: web.Request):
         v["review_ready"] = v["mac_ready"] and not phone_blocks_day
     keep = app_config().get("retain_days")
     kept = db.execute("select coalesce(sum(bytes),0) from chunks where start_ms>=?", (int((time.time() - keep * 86400) * 1000) if keep else 0,)).fetchone()[0]
-    try:
-        async with req.app["http"].get(f"{ASR}/health", timeout=aiohttp.ClientTimeout(total=2)) as r:
-            asr_ok = r.status == 200
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    http_cli = req.app.get("http")
+    if http_cli is None:
         asr_ok = False
+    else:
+        try:
+            async with http_cli.get(f"{ASR}/health", timeout=aiohttp.ClientTimeout(total=2)) as r:
+                asr_ok = r.status == 200
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            asr_ok = False
     if not asr_ok:
         q_sum["eta_min_low"] = None
         q_sum["eta_min_high"] = None
@@ -2940,12 +3019,19 @@ def day_bounds(date: str):
 
 
 def line_out(r):
-    """utt 表的一行 → App 用的一句。r = (id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf)"""
-    uid, s, e, text, lang, who, spk, engine, pas, flags, conf = r
-    return {"id": uid, "t": s, "dur": e - s, "text": text, "lang": lang, "who": who, "spk": spk, "engine": engine, "draft": pas == 1,
-            # low：这句拿不准（显示得淡）；hide：听不清（默认不显示）。定稿按可信度，初稿还没算，先按转写时的标记
-            "low": conf < CONF_OK if conf is not None else any(f in (flags or "") for f in ("low_agree", "fallback", "runaway", "asr_down")),
-            "hide": conf is not None and conf < CONF_HIDE, "conf": conf}
+    """utt 表的一行 → App 用的一句。兼容 11 列旧查询与 13 列（含 device, ver），始终输出 end_ms/device/ver。"""
+    uid, s, e, text, lang, who, spk, engine, pas, flags, conf = r[:11]
+    dev = r[11] if len(r) > 11 else None
+    ver = r[12] if len(r) > 12 else None
+    return {
+        "id": uid, "t": s, "end_ms": e, "dur": e - s, "text": text, "lang": lang, "who": who, "spk": spk,
+        "engine": engine, "draft": pas == 1,
+        # low：这句拿不准（显示得淡）；hide：听不清（默认不显示）。定稿按可信度，初稿还没算，先按转写时的标记
+        "low": conf < CONF_OK if conf is not None else any(f in (flags or "") for f in ("low_agree", "fallback", "runaway", "asr_down")),
+        "hide": conf is not None and conf < CONF_HIDE, "conf": conf,
+        "device": str(dev) if dev else "default",
+        "ver": str(ver) if ver is not None else "0",
+    }
 
 
 async def get_lines(req: web.Request):
@@ -2960,7 +3046,7 @@ async def get_lines(req: web.Request):
         at, aid = (int(x) for x in q["after"].split(":")) if q.get("after") else (None, None)
     except (KeyError, ValueError):
         return web.json_response({"error": "要 from 和 to（毫秒）"}, status=400)
-    cols = "id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf"
+    cols = "id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf,device,ver"
     if q.get("desc") == "1":
         rows = db.execute(f"select {cols} from utt where start_ms>=? and start_ms<? and end_ms-start_ms>=? order by start_ms desc, id desc limit ?", (a, b, min_dur, limit)).fetchall()
         return web.json_response({"lines": [line_out(r) for r in rows], "next": None}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
@@ -3005,7 +3091,7 @@ async def get_day(req: web.Request):
         (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + (get_ingest().day_queue_rev(a, b),)).encode()).hexdigest()[:20]
     if req.query.get("rev") == rev:
         return web.json_response({"same": True, "rev": rev})
-    rows = db.execute("select id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf from utt where start_ms>=? and start_ms<? order by start_ms, id", (a, b)).fetchall()
+    rows = db.execute("select id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf,device,ver from utt where start_ms>=? and start_ms<? order by start_ms, id", (a, b)).fetchall()
     # 0.16：lite=1 时每段只给句数，不带原文（一天的原文占了九成流量：12-02 是 374 KB 里的 302 KB）；原文由 /v1/lines 分页取
     lite = req.query.get("lite") == "1"
     segs = []
@@ -3334,6 +3420,204 @@ async def post_molo_client_status(req: web.Request):
     return await get_ingest().handle_post_client_status(req)
 
 
+async def get_molo_readiness(req: web.Request):
+    q = req.query
+    raw_from = q.get("from", "")
+    raw_to = q.get("to", "")
+    if not (
+        0 < len(raw_from) <= 16
+        and raw_from.isascii()
+        and raw_from.isdigit()
+        and 0 < len(raw_to) <= 16
+        and raw_to.isascii()
+        and raw_to.isdigit()
+    ):
+        return web.json_response({"error": "invalid_from_to"}, status=400)
+    from_ms = int(raw_from)
+    to_ms = int(raw_to)
+    stage = str(q.get("stage") or "").strip()
+    date_str = str(q.get("date") or "").strip()
+    if stage and stage not in ("work_base", "evening_base", "late_delta", "correction_delta"):
+        return web.json_response({"error": "invalid_stage"}, status=400)
+    if date_str:
+        if len(date_str) != 10:
+            return web.json_response({"error": "invalid_date"}, status=400)
+        try:
+            datetime.date.fromisoformat(date_str)
+        except ValueError:
+            return web.json_response({"error": "invalid_date"}, status=400)
+    if from_ms < 0 or to_ms <= from_ms or to_ms > molo_ingest.MAX_START_MS or (to_ms - from_ms) > molo_ingest.MAX_READINESS_SPAN_MS:
+        return web.json_response({"error": "invalid_interval_bounds"}, status=400)
+    if date_str:
+        start_d = datetime.datetime.fromtimestamp(from_ms / 1000).astimezone().date().isoformat()
+        end_d = datetime.datetime.fromtimestamp(max(from_ms, to_ms - 1) / 1000).astimezone().date().isoformat()
+        if start_d != date_str or end_d != date_str:
+            return web.json_response({"error": "date_interval_mismatch"}, status=400)
+    dev_param = q.get("device")
+    dev_clean = None
+    if dev_param is not None and dev_param != "":
+        dev_clean = molo_ingest._validate_device(dev_param)
+        if not dev_clean:
+            return web.json_response({"error": "invalid_device"}, status=400)
+    http_cli = req.app.get("http")
+    if http_cli is None:
+        asr_ok = False
+    else:
+        try:
+            async with http_cli.get(f"{ASR}/health", timeout=aiohttp.ClientTimeout(total=2)) as r:
+                asr_ok = r.status == 200
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            asr_ok = False
+    rebuild = STATE.get("rebuild")
+    rebuilding = isinstance(rebuild, dict) and bool(rebuild.get("running"))
+    # P0-01: HTTP API NEVER trusts client-supplied hard_fallback=1; server enforces stage + date wall-clock eligibility!
+    res = get_ingest().get_interval_readiness(
+        from_ms,
+        to_ms,
+        asr_ok=asr_ok,
+        rebuild_running=rebuilding,
+        device=dev_clean,
+        stage=stage,
+        date_str=date_str,
+        enforce_server_fallback=True,
+    )
+    return web.json_response(res, dumps=lambda o: json.dumps(o, ensure_ascii=False), headers={"Cache-Control": "no-store"})
+
+
+async def get_molo_reviews(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_list_reviews(req)
+
+
+async def get_molo_review(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_get_review(req)
+
+
+async def get_molo_playbooks(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_get_playbooks(req)
+
+
+async def post_molo_playbook_action(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_playbook_action(req)
+
+
+async def post_molo_todo_action(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_todo_action(req)
+
+
+async def post_molo_review_rerun(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_rerun_review(req)
+
+
+async def get_molo_jobs(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_list_jobs(req)
+
+
+async def get_molo_marks(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_list_marks(req)
+
+
+async def post_molo_marks(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_upsert_mark(req)
+
+
+async def post_molo_marks_delete(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_delete_mark(req)
+
+
+async def get_molo_speakers(req: web.Request):
+    import molo_review_api
+    asr_sp = None
+    try:
+        async with req.app["http"].get(f"{ASR}/v1/speakers", timeout=aiohttp.ClientTimeout(total=3)) as r:
+            if r.status == 200:
+                asr_sp = (await r.json()).get("speakers", [])
+    except Exception:
+        asr_sp = None
+    return await molo_review_api.handle_list_speakers(req, asr_speakers=asr_sp)
+
+
+async def post_molo_speakers(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_upsert_speaker(req)
+
+
+async def post_molo_speakers_delete(req: web.Request):
+    import molo_review_api
+
+    async def _del_asr(speaker_id: str):
+        async with req.app["http"].delete(f"{ASR}/v1/speakers/{speaker_id}") as r:
+            txt = await r.text()
+            if r.status not in (200, 404):
+                return False, f"asr_status_{r.status}:{txt[:120]}"
+        db.execute("update utt set who='other', score=null, ver=? where who=?", (new_utt_ver(), speaker_id))
+        db.commit()
+        return True, "ok"
+
+    return await molo_review_api.handle_delete_speaker(req, delete_asr_fn=_del_asr)
+
+
+async def post_molo_speaker_enroll(req: web.Request):
+    import molo_review_api
+    try:
+        o = await req.json()
+        speaker_id = str(o.get("speaker_id") or "").strip()
+        if not molo_review_api.SPEAKER_ID_RE.match(speaker_id):
+            return web.json_response({"error": "invalid_speaker_id"}, status=400)
+        pcm = voice_audio(o)
+    except (KeyError, ValueError, TypeError):
+        return web.json_response({"error": "要 speaker_id 与 start_ms+end_ms 或 ids"}, status=400)
+    if len(pcm) < RATE * 2:
+        return web.json_response({"error": "这段语音不到 2 秒，建议多选几句清晰原声"}, status=400)
+    async with req.app["http"].post(
+        f"{ASR}/v1/speakers/{speaker_id}?sr={RATE}" + ("&replace=1" if o.get("replace") else ""),
+        data=pcm.tobytes(),
+        headers={"Content-Type": "application/octet-stream"},
+    ) as r:
+        out = await r.json()
+        if r.status != 200:
+            return web.json_response(out, status=r.status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+    if speaker_id == ME:
+        STATE["me"] = True
+    display_name = str(o.get("display_name") or "").strip()
+    if display_name:
+        await molo_review_api._run_bounded(
+            "write",
+            molo_review_api._sync_upsert_speaker,
+            {
+                "speaker_id": speaker_id,
+                "display_name": display_name[:40],
+                "relation": str(o.get("relation") or "other"),
+                "persona_note": str(o.get("persona_note") or "")[:600],
+                "voice_enrolled": True,
+            },
+            timeout_sec=15.0,
+        )
+    now_t = int(time.time() * 1000)
+    req.app["tasks"].add(t := asyncio.create_task(relabel(req.app, max(0, now_t - 7 * 86400_000), now_t)))
+    t.add_done_callback(req.app["tasks"].discard)
+    return web.json_response({"ok": True, "speaker_id": speaker_id, **out}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+async def get_molo_periodic(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_list_periodic(req)
+
+
+async def post_molo_periodic_generate(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_generate_periodic(req)
+
+
 async def get_status(req: web.Request):
     last = db.execute("select max(end_ms) from chunks").fetchone()[0]
     last_rx_row = db.execute("select start_ms from chunks order by received_ms desc limit 1").fetchone()
@@ -3407,8 +3691,53 @@ async def post_pair(req: web.Request):
 
 
 async def get_devices(_req):
-    rows = db.execute("select id, name, created_ms, revoked from devices order by id").fetchall()
-    return web.json_response({"devices": [{"id": i, "name": n, "created_ms": c, "revoked": bool(r)} for i, n, c, r in rows]}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+    rows = db.execute("select id, name, created_ms, revoked, coalesce(role, 'capture'), bound_client_device from devices order by id").fetchall()
+    return web.json_response(
+        {"devices": [{"id": i, "name": n, "created_ms": c, "revoked": bool(r), "role": role, "bound_client_device": bound}
+                     for i, n, c, r, role, bound in rows]},
+        dumps=lambda x: json.dumps(x, ensure_ascii=False),
+    )
+
+
+async def post_bind_device(req: web.Request):
+    """Master-only explicit device role & client_device binding (P0-10)."""
+    try:
+        o = await req.json()
+        dev_token_id = int(o["device_token_id"])
+        role = str(o.get("role") or "capture").strip()
+        raw_client = o.get("client_device")
+    except (KeyError, ValueError, TypeError):
+        return web.json_response({"error": "invalid_params"}, status=400)
+    if role not in ("capture", "readonly_agent"):
+        return web.json_response({"error": "invalid_role"}, status=400)
+    client_dev = None
+    if role == "capture":
+        client_dev = molo_ingest._validate_device(raw_client)
+        if not client_dev:
+            return web.json_response({"error": "capture_requires_valid_client_device"}, status=400)
+    try:
+        db.execute("begin immediate")
+        if role == "capture":
+            conflict = db.execute(
+                "select id from devices where revoked=0 and role='capture' and bound_client_device=? and id!=?",
+                (client_dev, dev_token_id),
+            ).fetchone()
+            if conflict:
+                db.rollback()
+                return web.json_response({"error": "client_device_already_bound", "owner_id": conflict[0]}, status=409)
+        row = db.execute("select id from devices where id=? and revoked=0", (dev_token_id,)).fetchone()
+        if not row:
+            db.rollback()
+            return web.json_response({"error": "device_token_not_found"}, status=404)
+        db.execute("update devices set role=?, bound_client_device=? where id=?", (role, client_dev, dev_token_id))
+        db.commit()
+    except sqlite3.IntegrityError:
+        if db.in_transaction:
+            db.rollback()
+        return web.json_response({"error": "client_device_already_bound"}, status=409)
+    load_devices()
+    log(f"显式绑定设备令牌：id={dev_token_id} role={role} client_device={client_dev}")
+    return web.json_response({"ok": True, "device_token_id": dev_token_id, "role": role, "bound_client_device": client_dev})
 
 
 async def delete_device(req: web.Request):
@@ -3676,6 +4005,8 @@ async def finalizer(app):
                     if not utts:
                         continue
                 a, b = utts[0][0], utts[-1][0]
+                if get_ingest().has_failed_overlap(a - SEG_GAP_MS, utts[-1][1] + SEG_GAP_MS, dev):
+                    continue
                 if utts[-1][1] > now - FINAL_AFTER_MS:  # 还在说：只有说了很久的才先把前面的做掉（在一处停顿上切开）
                     old = [i for i in range(len(utts) - 1) if utts[i][1] < now - FINAL_AFTER_MS and utts[i + 1][0] - utts[i][1] >= 1500]
                     if not old or utts[old[-1]][1] - a < LONG_TALK_MS:
@@ -3797,29 +4128,38 @@ async def post_retranscribe(req: web.Request):
 
 # ---------- 我的声音 ----------
 async def relabel(app, a_ms: int, b_ms: int):
-    """教过（或忘掉）声音之后，把这段时间的句子重新认一遍是谁说的。只认人，不重转文字。"""
-    rows = db.execute("select id,device,start_ms,end_ms from utt where start_ms>=? and start_ms<? order by start_ms", (a_ms, b_ms)).fetchall()
+    """教过（或忘掉）声音之后，把这段时间的句子重新认一遍是谁说的。仅在识别成功且身份真正变化时更新 ver，避免误伤待办/经验卡！"""
+    rows = db.execute("select id,device,start_ms,end_ms,who,ver from utt where start_ms>=? and start_ms<? order by start_ms", (a_ms, b_ms)).fetchall()
     n = 0
-    for uid, dev, s, e in rows:
+    changed = 0
+    for uid, dev, s, e, old_who, old_ver in rows:
         pcm = clip(s, e, dev)
-        g = {}
-        if len(pcm) >= RATE:
-            try:
-                async with app["http"].post(f"{ASR}/v1/speakers/identify?sr={RATE}&who={ME}", data=pcm.tobytes(), headers={"Content-Type": "application/octet-stream"}) as r:
-                    g = await r.json() if r.status == 200 else {}
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                break
+        if len(pcm) < RATE:
+            continue
         try:
-            db.execute("update utt set who=?, score=?, ver=? where id=?", (who_of(g), g.get("score"), new_utt_ver(), uid))
-            db.commit()
-        except Exception:
-            if db.in_transaction:
-                db.rollback()
-            raise
+            async with app["http"].post(f"{ASR}/v1/speakers/identify?sr={RATE}", data=pcm.tobytes(), headers={"Content-Type": "application/octet-stream"}) as r:
+                if r.status != 200:
+                    continue
+                g = await r.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            break
+        new_who = who_of(g)
+        if new_who != old_who:
+            try:
+                db.execute(
+                    "update utt set who=?, score=?, ver=? where id=? and coalesce(ver,'')=coalesce(?, '')",
+                    (new_who, g.get("score"), new_utt_ver(), uid, old_ver),
+                )
+                db.commit()
+                changed += 1
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
         n += 1
         if n % 50 == 0:
             await asyncio.sleep(0)
-    log(f"重新认了一遍人：{n} 句")
+    log(f"重新认了一遍人：扫描 {n} 句，身份变更 {changed} 句")
 
 
 def voice_audio(o) -> np.ndarray:
@@ -3880,7 +4220,8 @@ async def delete_voice(req: web.Request):
         if r.status not in (200, 404):
             return web.json_response({"error": "asr 服务出错"}, status=502)
     STATE["me"] = False
-    db.execute("update utt set who=null where who is not null")
+    # P0 FIX: Only clear 'me' speaker labels; NEVER wipe other enrolled speakers (partner/boss/colleague)!
+    db.execute("update utt set who=null, score=null, ver=? where who=?", (new_utt_ver(), ME))
     db.commit()
     return web.json_response({"ok": True})
 
@@ -4599,8 +4940,44 @@ def cli(argv):
         print(f"{ok(llm_key())} AI provider: {LLM_PROVIDER or 'none'} {LLM_MODEL}")
         print(f"{ok(os.path.exists(PASS_FILE))} admin password set")
         print(f"  data: {DATA}  ·  port: {PORT}  ·  language: {LANG}  ·  LAN address: http://{lan_ip()}:{PORT}")
+    elif cmd == "bind-device":
+        if len(argv) < 3:
+            sys.exit("usage: yuyin_server.py bind-device <token_id> <capture|readonly_agent> [client_device]")
+        tid = int(argv[1])
+        role = argv[2].strip()
+        cdev = argv[3].strip() if len(argv) > 3 else None
+        if role not in ("capture", "readonly_agent"):
+            sys.exit("role must be capture or readonly_agent")
+        if role == "capture":
+            cdev = molo_ingest._validate_device(cdev)
+            if not cdev:
+                sys.exit("capture role requires a valid client_device")
+        else:
+            cdev = None
+        try:
+            db.execute("begin immediate")
+            if role == "capture":
+                conflict = db.execute("select id from devices where revoked=0 and role='capture' and bound_client_device=? and id!=?", (cdev, tid)).fetchone()
+                if conflict:
+                    db.rollback()
+                    sys.exit(f"client_device {cdev} already bound to token id {conflict[0]}")
+            if not db.execute("select 1 from devices where id=? and revoked=0", (tid,)).fetchone():
+                db.rollback()
+                sys.exit(f"active device token id {tid} not found")
+            db.execute("update devices set role=?, bound_client_device=? where id=?", (role, cdev, tid))
+            db.commit()
+        except sqlite3.IntegrityError:
+            if db.in_transaction:
+                db.rollback()
+            sys.exit(f"client_device {cdev} already bound concurrently")
+        print(f"Bound token id={tid} role={role} client_device={cdev}")
+    elif cmd == "list-devices":
+        for i, n, r, role, bound in db.execute(
+            "select id, name, revoked, coalesce(role, 'capture'), bound_client_device from devices order by id"
+        ).fetchall():
+            print(f"id={i} name={n} revoked={r} role={role} bound_client_device={bound}")
     else:
-        sys.exit("usage: yuyin_server.py [set-password | pair [url] | doctor]")
+        sys.exit("usage: yuyin_server.py [set-password | pair [url] | doctor | list-devices | bind-device <id> <role> [client_device]]")
 
 
 def main():
@@ -4617,7 +4994,7 @@ def main():
                     web.post("/v1/voice/test", post_voice_test), web.delete("/v1/voice", delete_voice),
                     web.get("/v1/audio", get_audio), web.post("/v1/settings", post_settings),
                     web.post("/v1/pair", post_pair), web.post("/v1/pair/new", post_pair_new),
-                    web.get("/v1/devices", get_devices), web.delete("/v1/devices/{id}", delete_device),
+                    web.get("/v1/devices", get_devices), web.post("/v1/devices/bind", post_bind_device), web.delete("/v1/devices/{id}", delete_device),
                     web.get("/v1/ota/{secret}/{name}", get_ota),
                     web.get("/admin", admin_file), web.get("/admin/", admin_file), web.get("/admin/app.js", admin_file), web.get("/admin/app.css", admin_file),
                     web.get("/admin/me", admin_me), web.get("/admin/vendor/{name}", admin_vendor), web.post("/admin/login", admin_login), web.post("/admin/logout", admin_logout),
@@ -4635,7 +5012,24 @@ def main():
                     web.post("/v1/sparks/rescue/{id}", post_spark_rescue), web.post("/v1/sparks/{id}", post_spark_update),
                     web.post("/v1/ask", post_ask), web.get("/v1/observability/today", get_observability),
                     web.get("/v1/prefs/focus", get_focus), web.put("/v1/prefs/focus", put_focus), web.get("/v1/marks", get_marks),
-                    web.post("/v1/molo/client_status", post_molo_client_status)])
+                    web.post("/v1/molo/client_status", post_molo_client_status),
+                    web.get("/v1/molo/readiness", get_molo_readiness),
+                    web.get("/v1/molo/reviews", get_molo_reviews),
+                    web.get("/v1/molo/review", get_molo_review),
+                    web.post("/v1/molo/reviews/rerun", post_molo_review_rerun),
+                    web.get("/v1/molo/jobs", get_molo_jobs),
+                    web.get("/v1/molo/playbooks", get_molo_playbooks),
+                    web.post("/v1/molo/playbooks/action", post_molo_playbook_action),
+                    web.post("/v1/molo/todos/action", post_molo_todo_action),
+                    web.get("/v1/molo/marks", get_molo_marks),
+                    web.post("/v1/molo/marks", post_molo_marks),
+                    web.post("/v1/molo/marks/delete", post_molo_marks_delete),
+                    web.get("/v1/molo/speakers", get_molo_speakers),
+                    web.post("/v1/molo/speakers", post_molo_speakers),
+                    web.post("/v1/molo/speakers/delete", post_molo_speakers_delete),
+                    web.post("/v1/molo/speakers/enroll", post_molo_speaker_enroll),
+                    web.get("/v1/molo/periodic", get_molo_periodic),
+                    web.post("/v1/molo/periodic/generate", post_molo_periodic_generate)])
     log(f"余音服务 {VERSION} 启动：0.0.0.0:{PORT}，数据在 {DATA}，转写走 {ASR}（备用 {VOICE}）")
     web.run_app(app, host="0.0.0.0", port=PORT, print=None)
 

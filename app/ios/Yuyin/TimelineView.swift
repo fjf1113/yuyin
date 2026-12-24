@@ -294,15 +294,18 @@ struct CalendarSheet: View {
     private func shift(_ n: Int) { month = Self.cal.date(byAdding: .month, value: n, to: month) ?? month }
 }
 
-/// 一句话前面的小标签：我 / 别人。没标过就不占地方。
+/// 一句话前面的小标签：我 / 人物画像名 / 别人。没标过就不占地方。
 struct WhoTag: View {
     let who: String?
+    @ObservedObject private var personaStore = MoloPersonaStore.shared
     var body: some View {
-        if let who {
-            Text(who == "me" ? "我" : "别人").font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(who == "me" ? Color.white : Color.sub)
+        if let who, let label = personaStore.displayName(for: who) {
+            let isMe = who == "me"
+            let isNamed = !isMe && who != "other"
+            Text(label).font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isMe ? Color.white : isNamed ? V5.accent : Color.sub)
                 .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(who == "me" ? Color.tint : Color.soft, in: Capsule())
+                .background(isMe ? Color.tint : isNamed ? V5.accentSoft : Color.soft, in: Capsule())
                 .padding(.top, 2)
         }
     }

@@ -278,6 +278,7 @@ struct ReplayView: View {
     @State private var nowM = ReplayModel.currentMinute()
     @State private var m = 0.0                 // 红线指着的时刻（当天第几分钟）
     @State private var open: Segment?
+    @State private var claimLine: Line?
     @State private var playing = false
     @State private var drive: Double?          // 要滚到的位置
     @AppStorage("onlyMe") private var onlyMe = false           // 设置 → 我的声音 →「时间轴只看我说的」
@@ -311,11 +312,19 @@ struct ReplayView: View {
             NavigationStack {
                 List(onlyMe && s.lines.contains { $0.who != nil } ? s.lines.filter { $0.who == "me" } : s.lines) { l in
                     HStack(alignment: .top) {
-                        Text(clock(l.t)).font(.footnote.monospacedDigit()).foregroundStyle(.secondary); WhoTag(who: l.who)
+                        Text(clock(l.t)).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                        Button {
+                            if l.who != "me" { claimLine = l }
+                        } label: {
+                            WhoTag(who: l.who ?? "other")
+                        }.buttonStyle(.plain)
                         Text(l.text).foregroundStyle(l.hide == true ? Color.secondary.opacity(0.6) : l.low == true ? Color.secondary : Color.primary)
                         if l.hide == true { Spacer(minLength: 4); Text("听不清").font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 1).background(Color.soft, in: Capsule()) }
                     }
                 }.navigationTitle("\(clock(s.start_ms)) – \(clock(s.end_ms))").navigationBarTitleDisplayMode(.inline)
+                .sheet(item: $claimLine) { line in
+                    MoloSpeakerClaimSheet(lineId: line.id, lineText: line.text).presentationDetents([.medium, .large])
+                }
             }.presentationDetents([.medium, .large])
         }
         .onAppear { if m == 0 { m = startM(md) } }

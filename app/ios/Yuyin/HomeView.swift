@@ -17,10 +17,14 @@ struct HomeView: View {
     @State private var showCenter = Config.argText("-open") == "center"
     @State private var showRhythm = Config.argText("-open") == "rhythm"
     @State private var showMarks = false
+    @State private var showMarkEditor = false
+    @State private var todayMarksCount = 0
     @State private var markPulse = false
     @State private var breathe = false
+    @ObservedObject private var markQ = MoloMarkQueue.shared
     enum Sheet: String, Identifiable { case link, transfer; var id: String { rawValue } }
     @AppStorage("finish") private var finish = "white"
+    @AppStorage("pendantMode") private var pendantMode = "lanyard"
 
     private var dark: Bool { scheme == .dark }
     private var on: Bool { pendant.link == .connected }
@@ -38,8 +42,12 @@ struct HomeView: View {
                     hero.padding(.horizontal, 22).padding(.top, 10)
                     ZStack {
                         stage
-                        PendantWeb(state: !on ? "off" : pendant.paused ? "paused" : "on", finish: finish, active: app.tab == 0)
+                        PendantWeb(state: !on ? "off" : pendant.paused ? "paused" : "on", finish: finish, mode: pendantMode, active: app.tab == 0)
                             .opacity(on ? 1 : 0.75).saturation(on ? 1 : 0)
+                        VStack {
+                            Spacer()
+                            modePicker.padding(.bottom, 6)
+                        }
                     }.frame(maxWidth: .infinity).frame(maxHeight: .infinity)
                     deck.padding(.horizontal, 18).padding(.bottom, 14)
                 }
@@ -51,7 +59,8 @@ struct HomeView: View {
         .sheet(isPresented: $showCenter) { DeviceCenterView(day: today) }
         .sheet(isPresented: $showRhythm) { RhythmSheet(model: rhythm).presentationDetents([.large]) }
         .sheet(isPresented: $showMarks) { MarksSheet { a in showMarks = false; app.openScene = a; app.date = Date(); app.tab = 1 }.presentationDetents([.medium, .large]) }
-        .task { while !Task.isCancelled { await app.refreshToday(); try? await Task.sleep(nanoseconds: 5_000_000_000) } }
+        .sheet(isPresented: $showMarkEditor) { MoloMarkEditorSheet(defaultDate: Date()) { Task { await refreshTodayMarksCount(); await app.refreshToday() } }.presentationDetents([.large]) }
+        .task { await refreshTodayMarksCount(); while !Task.isCancelled { await app.refreshToday(); try? await Task.sleep(nanoseconds: 5_000_000_000) } }
         .task { while !Task.isCancelled { if app.tab == 0 { await rhythm.load() }; try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         .onAppear { breathe = app.tab == 0 }
         .onChange(of: app.tab) { _, t in breathe = t == 0 }
@@ -84,6 +93,35 @@ struct HomeView: View {
                 Ellipse().stroke(Color.white.opacity(dark ? r.2 : r.1), lineWidth: 0.75).frame(width: r.0, height: r.0 * 0.36).offset(y: 70)
             }
         }.allowsHitTesting(false)
+    }
+
+    /// 3D 吊坠三形态切换胶囊（挂绳 / 磁吸 / 领夹）
+    private var modePicker: some View {
+        let items: [(String, String)] = [
+            ("lanyard", String(localized: "挂绳")),
+            ("magnetic", String(localized: "磁吸")),
+            ("clip", String(localized: "领夹")),
+        ]
+        return HStack(spacing: 2) {
+            ForEach(items, id: \.0) { key, label in
+                let sel = pendantMode == key
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { pendantMode = key }
+                } label: {
+                    Text(label)
+                        .font(.system(size: 12, weight: sel ? .semibold : .medium))
+                        .foregroundStyle(sel ? (dark ? .white : Color(red: 0.12, green: 0.14, blue: 0.22)) : (dark ? Color.white.opacity(0.62) : Color(red: 0.2, green: 0.22, blue: 0.32).opacity(0.7)))
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(Capsule().fill(sel ? (dark ? Color.white.opacity(0.18) : Color.white.opacity(0.85)) : .clear))
+                        .frame(minHeight: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Capsule().fill(dark ? Color.white.opacity(0.08) : Color.white.opacity(0.42)))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(dark ? 0.14 : 0.55), lineWidth: 0.7))
     }
 
     // MARK: 名字 + 状态胶囊 · 大字续航 · 带刻度的细尺 · 一行状态（点了看蓝牙连接）
@@ -171,7 +209,7 @@ struct HomeView: View {
         }.frame(width: w, alignment: .leading).animation(.easeOut(duration: 0.35), value: r.bar)
     }
 
-    // MARK: 下半：Smart Stack + 两张卡
+    // MARK: 下半：场景标记 + 设备中心（已移除旧版今日概览卡片，把空间留给 3D 吊坠与高频操作）
     private var deck: some View {
         let perm = dog.problems.first { $0.id == "perm" }
         return VStack(alignment: .leading, spacing: 11) {
@@ -182,32 +220,39 @@ struct HomeView: View {
                         .background(Color(red: 0.71, green: 0.33, blue: 0.04).opacity(0.88), in: Capsule())
                 }.buttonStyle(.plain)
             }
-            PulseStackCard(model: rhythm, day: today) { showRhythm = true }
             HStack(spacing: 12) { markCard; centerCard }
         }
     }
 
     private var markCard: some View {
-        let marks = today?.marks ?? []
-        return Button { mark() } label: {
+        let pendingN = markQ.pending.count
+        let totalN = todayMarksCount + markQ.marks(for: MoloMeta.dateKey(Date())).count
+        return Button { showMarkEditor = true } label: {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top) {
-                    Image(systemName: "bookmark").font(.system(size: 16, weight: .semibold))
+                    Image(systemName: "bookmark.fill").font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(markPulse ? .white : V5.accent).frame(width: 36, height: 36)
                         .background(markPulse ? V5.accent : V5.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .scaleEffect(markPulse ? 1.12 : 1)
                     Spacer()
-                    Button { showMarks = true } label: {
-                        Text("\(marks.count) 个 ›").font(.system(size: 11, weight: .semibold)).foregroundStyle(V5.sub)
-                            .padding(.horizontal, 8).padding(.vertical, 3).background(V5.cardSoft, in: Capsule())
+                    Button { app.openReviewDate = MoloMeta.dateKey(Date()); app.tab = 2 } label: {
+                        Text(pendingN > 0 ? "待传 \(pendingN) ›" : "\(totalN) 个 ›").font(.system(size: 11, weight: .semibold)).foregroundStyle(pendingN > 0 ? V5.amber : V5.sub)
+                            .padding(.horizontal, 8).padding(.vertical, 3).background(pendingN > 0 ? V5.amberSoft : V5.cardSoft, in: Capsule())
                     }.buttonStyle(.plain)
                 }
                 Spacer(minLength: 6)
-                Text("标记这一刻").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(V5.ink)
-                Text(marks.last.map { String(localized: "刚记 \(clock($0)) · 已上曲线") } ?? String(localized: "轻点留住当下")).font(.system(size: 12)).foregroundStyle(V5.sub).lineLimit(1).padding(.top, 2)
+                Text("场景标记").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(V5.ink)
+                Text(pendingN > 0 ? "离线已存 \(pendingN) 条 · 回家同步" : "标开会/娱乐 · 补上下文").font(.system(size: 12)).foregroundStyle(V5.sub).lineLimit(1).padding(.top, 2)
             }.padding(.horizontal, 15).padding(.vertical, 13).frame(maxWidth: .infinity, minHeight: 108, maxHeight: 108, alignment: .leading)
             .porcelain(22)
         }.buttonStyle(PressStyle())
+    }
+
+    private func refreshTodayMarksCount() async {
+        let d = MoloMeta.dateKey(Date())
+        if let r = try? await MoloAPI.get("/v1/molo/marks?date=\(d)", as: MoloMarksResp.self, timeout: 6) {
+            todayMarksCount = (r.marks ?? []).count
+        }
     }
 
     private var centerCard: some View {
@@ -448,6 +493,7 @@ struct Tile<Extra: View>: View {
 struct PendantWeb: UIViewRepresentable {
     var state: String
     var finish = "white"
+    var mode = "lanyard"
     var active = true
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> WKWebView {
@@ -458,6 +504,7 @@ struct PendantWeb: UIViewRepresentable {
         context.coordinator.web = w
         context.coordinator.state = state
         context.coordinator.finish = finish
+        context.coordinator.mode = mode
         context.coordinator.load()
         return w
     }
@@ -465,6 +512,7 @@ struct PendantWeb: UIViewRepresentable {
         let c = context.coordinator
         if c.state != state { c.state = state; w.evaluateJavaScript("window.setState && setState('\(state)')") }
         if c.finish != finish { c.finish = finish; w.evaluateJavaScript("window.setFinish && setFinish('\(finish)')") }
+        if c.mode != mode { c.mode = mode; w.evaluateJavaScript("window.setMode && setMode('\(mode)')") }
         if c.active != active { c.active = active; w.evaluateJavaScript("window.setActive && setActive(\(active))") }
     }
 
@@ -472,7 +520,7 @@ struct PendantWeb: UIViewRepresentable {
     /// App 在后台待久了、或者是被吊坠在后台叫起来的（那时候根本画不了）。所以每次回到前台都看一眼，不对就重新载入。
     final class Coordinator: NSObject, WKNavigationDelegate {
         weak var web: WKWebView?
-        var state = "off", finish = "white", active = true
+        var state = "off", finish = "white", mode = "lanyard", active = true
         private var loadedInBackground = false, loadedAt: Date?
         private var observer: NSObjectProtocol?
 
@@ -492,7 +540,7 @@ struct PendantWeb: UIViewRepresentable {
             loadedAt = Date()
             loadedInBackground = UIApplication.shared.applicationState != .active
             // 开着的时候显卡资源被收走：页面自己重新载入
-            webView.evaluateJavaScript("(function(){ var c = document.querySelector('canvas'); if (c) c.addEventListener('webglcontextlost', function(){ setTimeout(function(){ location.reload() }, 300) }); window.setState && setState('\(state)'); window.setFinish && setFinish('\(finish)'); window.setActive && setActive(\(active)) })()")
+            webView.evaluateJavaScript("(function(){ var c = document.querySelector('canvas'); if (c) c.addEventListener('webglcontextlost', function(){ setTimeout(function(){ location.reload() }, 300) }); window.setState && setState('\(state)'); window.setFinish && setFinish('\(finish)'); window.setMode && setMode('\(mode)'); window.setActive && setActive(\(active)) })()")
         }
 
         /// 系统把网页的进程整个收走了：画面会是一片空白

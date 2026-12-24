@@ -59,8 +59,14 @@ VAD_KEEP_SECONDS = 70  # > Silero VAD buffer_size_in_seconds (60s)
 
 _DEVICE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _RECORDING_STATES = frozenset({"recording", "paused", "disconnected", "storage_error", "initializing", "unknown"})
+_READY_RECORDING_STATES = frozenset({"recording", "paused", "disconnected"})
 _PENDANT_LINKS = frozenset({"off", "bluetoothOff", "denied", "unsupported", "scanning", "connecting", "connected", "unknown"})
+_READY_PENDANT_LINKS = frozenset({"off", "bluetoothOff", "denied", "unsupported", "scanning", "connecting", "connected"})
 _LOCATION_STATES = frozenset({"always", "whenInUse", "disabled", "denied", "unknown"})
+MAX_CLOCK_SKEW_MS = 30_000
+MAX_OFFSET_JUMP_MS = 15_000
+CLOCK_SAFETY_MARGIN_MS = 5_000
+MAX_READINESS_SPAN_MS = 7 * 86_400_000
 
 
 def _validate_device(raw: Any) -> Optional[str]:
@@ -326,18 +332,30 @@ class AsyncIngestManager:
                 )
                 """
             )
-            try:
-                self.conn.execute(
-                    "alter table client_sync_status add column progress_reported_ms integer not null default 0"
-                )
-            except sqlite3.OperationalError:
-                pass
-            try:
-                self.conn.execute(
-                    "alter table client_sync_status add column latest_observed_ms integer not null default 0"
-                )
-            except sqlite3.OperationalError:
-                pass
+            for col_def in (
+                "progress_reported_ms integer not null default 0",
+                "latest_observed_ms integer not null default 0",
+                "full_status_epoch text not null default ''",
+                "full_status_seq integer not null default 0",
+                "full_observed_ms integer not null default 0",
+                "prev_offset_ms integer",
+                "offset_jump_flagged integer not null default 0",
+                "progress_epoch text not null default ''",
+                "progress_seq integer not null default 0",
+                "progress_observed_ms integer not null default 0",
+                "progress_pending_chunks integer",
+                "progress_pending_ms integer",
+                "progress_oldest_pending_start_ms integer",
+            ):
+                try:
+                    self.conn.execute(f"alter table client_sync_status add column {col_def}")
+                except sqlite3.OperationalError:
+                    pass
+            # Backfill separated full_* columns for rows created before Phase 1B
+            self.conn.execute(
+                "update client_sync_status set full_status_epoch=status_epoch, full_status_seq=status_seq, "
+                "full_observed_ms=observed_ms where full_status_epoch='' and reported_ms>0"
+            )
             self.conn.execute(
                 """
                 create table if not exists client_retired_epochs (
@@ -345,6 +363,25 @@ class AsyncIngestManager:
                     status_epoch text not null,
                     retired_ms integer not null,
                     primary key (device, status_epoch)
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                create table if not exists client_confirmed_coverage (
+                    device text not null,
+                    day_str text not null,
+                    candidate_to_ms integer not null default 0,
+                    c1_epoch text not null default '',
+                    c1_seq integer not null default 0,
+                    c1_reported_ms integer not null default 0,
+                    c2_epoch text not null default '',
+                    c2_seq integer not null default 0,
+                    c2_reported_ms integer not null default 0,
+                    covered_until_ms integer not null default 0,
+                    invalidation_ver integer not null default 0,
+                    updated_ms integer not null default 0,
+                    primary key (device, day_str)
                 )
                 """
             )
@@ -568,6 +605,34 @@ class AsyncIngestManager:
         ).fetchone()
         return row[0] if row and row[0] else None
 
+    def _check_principal_device_binding(self, req: web.Request, device: str) -> Optional[web.Response]:
+        """P0-10: Enforce role & bound_client_device for paired device tokens."""
+        role = req.get("principal_role") if hasattr(req, "get") else getattr(req, "principal_role", None)
+        if role is None or role == "master":
+            return None
+        if role == "readonly_agent":
+            return web.json_response({"error": "readonly_agent_forbidden"}, status=403)
+        bound = req.get("principal_bound_device") if hasattr(req, "get") else getattr(req, "principal_bound_device", None)
+        if not bound:
+            return web.json_response({"error": "device_binding_required"}, status=403)
+        if bound != device:
+            return web.json_response({"error": "device_token_mismatch"}, status=403)
+        return None
+
+    def _invalidate_coverage_in_tx(self, device: str, start_ms: int, now_ms: int) -> None:
+        """P1-04: Invalidate both confirmed and in-progress candidate coverage on late chunk arrival."""
+        self.conn.execute(
+            "update client_confirmed_coverage set "
+            "covered_until_ms = min(covered_until_ms, ?), "
+            "candidate_to_ms = min(candidate_to_ms, ?), "
+            "c1_epoch='', c1_seq=0, c1_reported_ms=0, "
+            "c2_epoch='', c2_seq=0, c2_reported_ms=0, "
+            "invalidation_ver = invalidation_ver + 1, "
+            "updated_ms = ? "
+            "where device=? and max(covered_until_ms, candidate_to_ms) > ?",
+            (start_ms, start_ms, now_ms, device, start_ms),
+        )
+
     async def handle_post_chunk(self, req: web.Request) -> web.Response:
         self._ensure_async_primitives()
         try:
@@ -579,6 +644,10 @@ class AsyncIngestManager:
                 return web.json_response({"error": "invalid start_ms"}, status=400)
         except (KeyError, ValueError):
             return web.json_response({"error": "需要 start_ms"}, status=400)
+
+        bind_err = self._check_principal_device_binding(req, device)
+        if bind_err is not None:
+            return bind_err
 
         body = await req.read()
         if len(body) > MAX_CHUNK_BYTES:
@@ -659,6 +728,7 @@ class AsyncIngestManager:
                                 "where device=? and start_ms=?",
                                 (device, start_ms),
                             )
+                            self._invalidate_coverage_in_tx(device, start_ms, int(time.time() * 1000))
                             self._bump_rev_in_tx()
                             self._commit()
                         except Exception:
@@ -712,6 +782,7 @@ class AsyncIngestManager:
                             "where device=? and start_ms=?",
                             (digest, device, start_ms),
                         )
+                        self._invalidate_coverage_in_tx(device, start_ms, int(time.time() * 1000))
                     elif q_state is not None:
                         self.conn.execute(
                             "update chunk_queue set sha256=? where device=? and start_ms=?",
@@ -773,6 +844,7 @@ class AsyncIngestManager:
                     ") values(?,?,?,?,?,?,?,?,0,0,?,'pending',0,0,null)",
                     (device, start_ms, end_ms, len(frames), lost, len(body), is_final, digest, now_ms),
                 )
+                self._invalidate_coverage_in_tx(device, start_ms, now_ms)
                 self._bump_rev_in_tx()
                 self._commit()
             except Exception as exc:
@@ -833,7 +905,7 @@ class AsyncIngestManager:
         return True
 
     def _maybe_merge_progress_headers(self, device: str, headers: Any) -> None:
-        """Merge optional X-Molo-* sync progress headers without clobbering full status freshness (P1-13)."""
+        """P1-02: Write X-Molo-* headers strictly to separated progress_* columns; never clobber full heartbeat state."""
         if not headers:
             return
         try:
@@ -852,8 +924,8 @@ class AsyncIngestManager:
             raw_obs = headers.get("X-Molo-Observed-Ms")
             now_ms = int(time.time() * 1000)
             obs_ms = int(raw_obs) if raw_obs is not None else now_ms
-            if obs_ms < 0 or obs_ms > MAX_START_MS:
-                obs_ms = now_ms
+            if obs_ms < 0 or obs_ms > MAX_START_MS or abs(obs_ms - now_ms) > MAX_CLOCK_SKEW_MS:
+                return
             raw_oldest = headers.get("X-Molo-Oldest-Pending-Ms")
             oldest_ms = int(raw_oldest) if raw_oldest not in (None, "") else None
             if oldest_ms is not None and (oldest_ms < 0 or oldest_ms > MAX_START_MS):
@@ -866,38 +938,63 @@ class AsyncIngestManager:
             self._begin_write()
             try:
                 prev = self.conn.execute(
-                    "select status_epoch, status_seq, max(observed_ms, latest_observed_ms), newest_pending_end_ms "
+                    "select full_status_epoch, full_status_seq, progress_epoch, progress_seq, "
+                    "max(observed_ms, latest_observed_ms), progress_observed_ms, prev_offset_ms, reported_ms "
                     "from client_sync_status where device=?",
                     (device,),
                 ).fetchone()
-                if prev is not None and not self._check_and_retire_epoch_in_tx(
-                    device, str(prev[0] or ""), int(prev[1] or 0), int(prev[2] or 0), epoch, seq, obs_ms, now_ms
-                ):
-                    self._rollback()
-                    return
+                if prev is not None:
+                    # P1-01: Reject progress header with suspicious adjacent clock offset jump!
+                    if prev[6] is not None:
+                        p_rep_ms = int(prev[7] or 0)
+                        if p_rep_ms <= 0 or abs(now_ms - p_rep_ms) <= 3600_000:
+                            if abs((obs_ms - now_ms) - int(prev[6])) > MAX_OFFSET_JUMP_MS:
+                                self._rollback()
+                                return
+                    full_ep = str(prev[0] or "")
+                    cur_prog_ep = str(prev[2] or full_ep)
+                    cur_prog_seq = int(prev[3] or prev[1] or 0)
+                    cur_prog_obs = int(prev[5] or 0)
+                    if cur_prog_ep == epoch and seq <= cur_prog_seq:
+                        self._rollback()
+                        return
+                    if cur_prog_ep and cur_prog_ep != epoch:
+                        # P0-02 FIX: NEVER let a late progress header from an old epoch (including current full_status_epoch)
+                        # or an older observation overwrite a newer unconfirmed progress_epoch!
+                        if full_ep and epoch == full_ep and cur_prog_ep != full_ep:
+                            self._rollback()
+                            return
+                        if obs_ms <= cur_prog_obs:
+                            self._rollback()
+                            return
+                        if self.conn.execute(
+                            "select 1 from client_retired_epochs where device=? and status_epoch=?",
+                            (device, epoch),
+                        ).fetchone():
+                            self._rollback()
+                            return
                 if prev is None:
                     self.conn.execute(
                         "insert into client_sync_status("
-                        "device, status_epoch, status_seq, observed_ms, latest_observed_ms, reported_ms, progress_reported_ms, "
+                        "device, status_epoch, status_seq, observed_ms, latest_observed_ms, reported_ms, "
+                        "progress_epoch, progress_seq, progress_observed_ms, progress_reported_ms, "
+                        "progress_pending_chunks, progress_pending_ms, progress_oldest_pending_start_ms, "
                         "pending_chunks, pending_ms, oldest_pending_start_ms, uploading_start_ms"
-                        ") values(?,?,?,?,?,0,?,?,?,?,?)",
-                        (device, epoch, seq, obs_ms, obs_ms, now_ms, pend_chunks, pend_ms, oldest_ms, up_ms),
+                        ") values(?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            device, "", 0, 0, 0,
+                            epoch, seq, obs_ms, now_ms, pend_chunks, pend_ms, oldest_ms,
+                            0, 0, None, up_ms,
+                        ),
                     )
                 else:
-                    # P1-12 + P1-13: Advance latest_observed_ms for cross-epoch ordering while keeping full reported_ms honest!
-                    prev_latest_obs = int(prev[2] or 0)
-                    new_latest_obs = max(prev_latest_obs, obs_ms)
-                    prev_newest = prev[3]
-                    new_newest = prev_newest
-                    if pend_chunks == 0:
-                        new_newest = None
-                    elif oldest_ms is not None and prev_newest is not None and oldest_ms > int(prev_newest):
-                        new_newest = None
+                    # P0-02: Progress headers ONLY update progress_* columns; NEVER mutate full_* / authoritative pending_*!
                     self.conn.execute(
-                        "update client_sync_status set status_epoch=?, status_seq=?, latest_observed_ms=?, "
-                        "progress_reported_ms=?, pending_chunks=?, pending_ms=?, oldest_pending_start_ms=?, "
-                        "newest_pending_end_ms=?, uploading_start_ms=? where device=?",
-                        (epoch, seq, new_latest_obs, now_ms, pend_chunks, pend_ms, oldest_ms, new_newest, up_ms, device),
+                        "update client_sync_status set "
+                        "progress_epoch=?, progress_seq=?, progress_observed_ms=?, progress_reported_ms=?, "
+                        "progress_pending_chunks=?, progress_pending_ms=?, progress_oldest_pending_start_ms=?, uploading_start_ms=? "
+                        "where device=?",
+                        (epoch, seq, obs_ms, now_ms, pend_chunks, pend_ms, oldest_ms, up_ms, device),
                     )
                 self._commit()
             except Exception:
@@ -921,6 +1018,9 @@ class AsyncIngestManager:
         device = _validate_device(body.get("device"))
         if not device:
             return web.json_response({"error": "invalid device"}, status=400)
+        bind_err = self._check_principal_device_binding(req, device)
+        if bind_err is not None:
+            return bind_err
         schema_ver = _strict_int(body.get("schema_version", 1), 1, 10)
         ok_ep, epoch = _opt_str(body.get("status_epoch"), 64)
         seq = _strict_int(body.get("status_seq"), 0, 2**62)
@@ -962,29 +1062,123 @@ class AsyncIngestManager:
             return web.json_response({"error": "invalid state enum"}, status=400)
 
         now_ms = int(time.time() * 1000)
+        # P0-01 / P1-01: Extreme future clock skew flags untrusted on existing row & rejects without advancing watermarks!
+        if obs_ms > now_ms + MAX_CLOCK_SKEW_MS:
+            async with self._http_lock:
+                self._begin_write()
+                try:
+                    self.conn.execute(
+                        "update client_sync_status set offset_jump_flagged=1 where device=?",
+                        (device,),
+                    )
+                    self._commit()
+                except Exception:
+                    self._rollback()
+            return web.json_response({"ok": False, "error": "clock_skew_rejected", "reported_ms": now_ms}, status=400)
+
+        cur_offset_ms = obs_ms - now_ms
         async with self._http_lock:
             self._begin_write()
             try:
                 prev = self.conn.execute(
-                    "select status_epoch, status_seq, max(observed_ms, latest_observed_ms) from client_sync_status where device=?",
+                    "select full_status_epoch, full_status_seq, "
+                    "case when coalesce(offset_jump_flagged, 0) = 0 "
+                    "then max(observed_ms, latest_observed_ms) "
+                    "else latest_observed_ms end, "
+                    "prev_offset_ms, reported_ms, progress_epoch, progress_seq, progress_observed_ms, progress_reported_ms, "
+                    "progress_pending_chunks, progress_pending_ms, progress_oldest_pending_start_ms "
+                    "from client_sync_status where device=?",
                     (device,),
                 ).fetchone()
+                prev_trusted_latest = int(prev[2] or 0) if prev is not None else 0
+                prev_prog_obs = int(prev[7] or 0) if prev is not None else 0
+
+                # P1-01 FIX: Evaluate clock trustworthiness BEFORE retiring any trusted epoch!
+                clock_bad = abs(cur_offset_ms) > MAX_CLOCK_SKEW_MS
+                offset_jump = 0
+                if prev is not None and prev[3] is not None:
+                    prev_rep = int(prev[4] or 0)
+                    if prev_rep <= 0 or abs(now_ms - prev_rep) <= 3600_000:
+                        if abs(cur_offset_ms - int(prev[3])) > MAX_OFFSET_JUMP_MS:
+                            offset_jump = 1
+                is_untrusted = clock_bad or (offset_jump == 1)
+
+                if is_untrusted and prev is not None:
+                    # Same-epoch stale check still applies; cross-epoch untrusted MUST NOT retire trusted prev epoch!
+                    if str(prev[0] or "") == epoch and seq <= int(prev[1] or 0):
+                        self._rollback()
+                        return web.json_response({"ok": True, "stale": True, "reported_ms": now_ms})
+                    self.conn.execute(
+                        "update client_sync_status set offset_jump_flagged=1 where device=?",
+                        (device,),
+                    )
+                    self._commit()
+                    return web.json_response({"ok": True, "stale": False, "clock_untrusted": True, "reported_ms": now_ms})
+
+                # Trusted heartbeat: check epoch retirement against max(trusted_full_watermark, verified_progress_obs)
+                epoch_check_obs = max(prev_trusted_latest, prev_prog_obs) if (prev is not None and str(prev[5] or "") != epoch) else prev_trusted_latest
                 if prev is not None and not self._check_and_retire_epoch_in_tx(
-                    device, str(prev[0] or ""), int(prev[1] or 0), int(prev[2] or 0), epoch, seq, obs_ms, now_ms
+                    device, str(prev[0] or ""), int(prev[1] or 0), epoch_check_obs, epoch, seq, obs_ms, now_ms
                 ):
                     self._rollback()
                     return web.json_response({"ok": True, "stale": True, "reported_ms": now_ms})
-                new_latest_obs = max(int(prev[2] or 0), obs_ms) if prev is not None else obs_ms
+
+                # P1-01: Trusted watermark is strictly advanced ONLY by clock-verified full heartbeats (NEVER progress_observed_ms)!
+                new_latest_obs = prev_trusted_latest if is_untrusted else max(prev_trusted_latest, obs_ms)
+                saved_offset = (int(prev[3]) if (prev is not None and prev[3] is not None) else None) if is_untrusted else cur_offset_ms
+                # P0-02: Preserve newer progress_* columns both within same epoch AND when a newer unretired epoch's progress arrived first!
+                p_ep, p_seq, p_obs, p_rep, p_pc, p_pm, p_old = (
+                    (str(prev[5] or ""), int(prev[6] or 0), int(prev[7] or 0), int(prev[8] or 0), prev[9], prev[10], prev[11])
+                    if prev is not None else ("", 0, 0, 0, None, None, None)
+                )
+                p_ep_retired = False
+                if p_ep and p_ep != epoch:
+                    p_ep_retired = (
+                        self.conn.execute(
+                            "select 1 from client_retired_epochs where device=? and status_epoch=?",
+                            (device, p_ep),
+                        ).fetchone()
+                        is not None
+                    )
+                keep_prev_prog = (
+                    is_untrusted
+                    or (bool(p_ep) and p_ep == epoch and p_seq > seq)
+                    or (bool(p_ep) and p_ep != epoch and not p_ep_retired)
+                )
+                if not keep_prev_prog:
+                    p_ep, p_seq, p_obs, p_rep, p_pc, p_pm, p_old = epoch, seq, obs_ms, now_ms, pend_chunks, pend_ms, oldest_ms
+
                 self.conn.execute(
-                    "insert or replace into client_sync_status("
+                    "insert into client_sync_status("
                     "device, schema_version, status_epoch, status_seq, observed_ms, latest_observed_ms, reported_ms, progress_reported_ms, "
+                    "full_status_epoch, full_status_seq, full_observed_ms, prev_offset_ms, offset_jump_flagged, "
+                    "progress_epoch, progress_seq, progress_observed_ms, progress_pending_chunks, progress_pending_ms, progress_oldest_pending_start_ms, "
                     "pending_chunks, pending_ms, oldest_pending_start_ms, newest_pending_end_ms, "
                     "uploading_start_ms, last_acked_end_ms, last_audio_packet_ms, last_persisted_end_ms, "
                     "recording_state, pendant_link, pendant_battery, storage_error, failed_chunks, "
                     "track_pending, location_state, app_version, app_build"
-                    ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "on conflict(device) do update set "
+                    "schema_version=excluded.schema_version, status_epoch=excluded.status_epoch, status_seq=excluded.status_seq, "
+                    "observed_ms=excluded.observed_ms, latest_observed_ms=excluded.latest_observed_ms, reported_ms=excluded.reported_ms, "
+                    "progress_reported_ms=excluded.progress_reported_ms, full_status_epoch=excluded.full_status_epoch, "
+                    "full_status_seq=excluded.full_status_seq, full_observed_ms=excluded.full_observed_ms, "
+                    "prev_offset_ms=excluded.prev_offset_ms, offset_jump_flagged=excluded.offset_jump_flagged, "
+                    "progress_epoch=excluded.progress_epoch, progress_seq=excluded.progress_seq, "
+                    "progress_observed_ms=excluded.progress_observed_ms, progress_pending_chunks=excluded.progress_pending_chunks, "
+                    "progress_pending_ms=excluded.progress_pending_ms, progress_oldest_pending_start_ms=excluded.progress_oldest_pending_start_ms, "
+                    "pending_chunks=excluded.pending_chunks, pending_ms=excluded.pending_ms, "
+                    "oldest_pending_start_ms=excluded.oldest_pending_start_ms, newest_pending_end_ms=excluded.newest_pending_end_ms, "
+                    "uploading_start_ms=excluded.uploading_start_ms, last_acked_end_ms=excluded.last_acked_end_ms, "
+                    "last_audio_packet_ms=excluded.last_audio_packet_ms, last_persisted_end_ms=excluded.last_persisted_end_ms, "
+                    "recording_state=excluded.recording_state, pendant_link=excluded.pendant_link, "
+                    "pendant_battery=excluded.pendant_battery, storage_error=excluded.storage_error, "
+                    "failed_chunks=excluded.failed_chunks, track_pending=excluded.track_pending, "
+                    "location_state=excluded.location_state, app_version=excluded.app_version, app_build=excluded.app_build",
                     (
-                        device, schema_ver, epoch, seq, obs_ms, new_latest_obs, now_ms, now_ms,
+                        device, schema_ver, epoch, seq, obs_ms, new_latest_obs, now_ms, p_rep,
+                        epoch, seq, obs_ms, saved_offset, 1 if is_untrusted else 0,
+                        p_ep, p_seq, p_obs, p_pc, p_pm, p_old,
                         pend_chunks, pend_ms, oldest_ms, newest_ms,
                         uploading_ms, acked_ms, pkt_ms, pers_ms,
                         rec_state, link_state, battery, storage_err, failed_chunks,
@@ -995,42 +1189,85 @@ class AsyncIngestManager:
             except Exception:
                 self._rollback()
                 raise
-        return web.json_response({"ok": True, "stale": False, "reported_ms": now_ms})
+        return web.json_response({"ok": True, "stale": False, "clock_untrusted": is_untrusted, "reported_ms": now_ms})
 
-    def get_phone_sync(self) -> Optional[dict[str, Any]]:
-        row = self.conn.execute(
-            "select device, schema_version, status_epoch, status_seq, observed_ms, reported_ms, progress_reported_ms, "
-            "pending_chunks, pending_ms, oldest_pending_start_ms, newest_pending_end_ms, "
-            "uploading_start_ms, last_acked_end_ms, last_audio_packet_ms, last_persisted_end_ms, "
-            "recording_state, pendant_link, pendant_battery, storage_error, failed_chunks, "
-            "track_pending, location_state, app_version, app_build "
-            "from client_sync_status order by max(reported_ms, progress_reported_ms) desc limit 1"
-        ).fetchone()
-        if not row:
-            return None
-        now_ms = int(time.time() * 1000)
+    def _row_to_phone_sync(self, row: Any, now_ms: int) -> dict[str, Any]:
         reported_ms = int(row[5] or 0)
         prog_ms = int(row[6] or 0)
-        full_age = max(0, int((now_ms - reported_ms) / 1000)) if reported_ms > 0 else 999999
-        prog_ref = max(reported_ms, prog_ms)
-        prog_age = max(0, int((now_ms - prog_ref) / 1000)) if prog_ref > 0 else 999999
-        full_fresh = "fresh" if full_age <= 120 else ("stale" if full_age <= 300 else "offline")
-        prog_fresh = "fresh" if prog_age <= 120 else ("stale" if prog_age <= 300 else "offline")
+        full_ep = str(row[24] or row[2] or "")
+        full_seq = int(row[25] or row[3] or 0)
+        full_obs = int(row[26] or row[4] or 0)
+        offset_jump = bool(row[27])
+        prog_ep = str(row[28] or "")
+        prog_seq = int(row[29] or 0)
+
+        # P0-01 / P1-01: Exact millisecond freshness bounds [0, 120_000] (never truncate 120,999ms to 120s!)
+        raw_full_age_ms = (now_ms - reported_ms) if reported_ms > 0 else 999_999_000
+        full_age = int(raw_full_age_ms // 1000)
+        clock_untrusted = (
+            reported_ms <= 0
+            or full_obs <= 0
+            or reported_ms > now_ms + MAX_CLOCK_SKEW_MS
+            or full_obs > now_ms + MAX_CLOCK_SKEW_MS
+            or abs(full_obs - reported_ms) > MAX_CLOCK_SKEW_MS
+            or offset_jump
+        )
+        same_ep_prog = bool(full_ep) and prog_ep == full_ep and prog_seq > full_seq
+        prog_ref = max(reported_ms, prog_ms) if (bool(full_ep) and prog_ep == full_ep and prog_seq >= full_seq) else reported_ms
+        raw_prog_age_ms = (now_ms - prog_ref) if prog_ref > 0 else 999_999_000
+        prog_age = int(raw_prog_age_ms // 1000)
+
+        if raw_full_age_ms < 0:
+            full_fresh = "untrusted"
+        elif raw_full_age_ms > 300_000:
+            full_fresh = "offline"
+        elif raw_full_age_ms > 120_000:
+            full_fresh = "stale"
+        elif clock_untrusted:
+            full_fresh = "untrusted"
+        else:
+            full_fresh = "fresh"
+
+        if raw_prog_age_ms < 0:
+            prog_fresh = "untrusted"
+        elif raw_prog_age_ms <= 120_000:
+            prog_fresh = "fresh"
+        elif raw_prog_age_ms <= 300_000:
+            prog_fresh = "stale"
+        else:
+            prog_fresh = "offline"
+
+        # Display fields (for UI dashboard) vs independent authoritative full-heartbeat fields (for readiness!)
+        full_pending_chunks = int(row[7])
+        full_pending_ms = int(row[8])
+        full_oldest_ms = row[9]
+        eff_pending_chunks = int(row[30]) if (same_ep_prog and row[30] is not None) else full_pending_chunks
+        eff_pending_ms = int(row[31]) if (same_ep_prog and row[31] is not None) else full_pending_ms
+        eff_oldest_ms = row[32] if same_ep_prog else full_oldest_ms
+
         return {
             "device": row[0],
             "schema_version": int(row[1]),
-            "status_epoch": row[2],
-            "status_seq": int(row[3]),
-            "observed_ms": int(row[4]),
+            "status_epoch": full_ep,
+            "status_seq": full_seq,
+            "observed_ms": full_obs,
+            "full_observed_ms": full_obs,
             "reported_ms": reported_ms,
             "progress_reported_ms": prog_ms,
             "age_sec": full_age,
+            "age_ms": raw_full_age_ms,
             "progress_age_sec": prog_age,
             "freshness": full_fresh,
             "upload_freshness": prog_fresh,
-            "pending_chunks": int(row[7]),
-            "pending_ms": int(row[8]),
-            "oldest_pending_start_ms": row[9],
+            "clock_untrusted": clock_untrusted,
+            "offset_jump_flagged": offset_jump,
+            "progress_epoch_mismatch": bool(prog_ep) and prog_ep != full_ep,
+            "pending_chunks": eff_pending_chunks,
+            "pending_ms": eff_pending_ms,
+            "oldest_pending_start_ms": eff_oldest_ms,
+            "full_pending_chunks": full_pending_chunks,
+            "full_pending_ms": full_pending_ms,
+            "full_oldest_pending_start_ms": full_oldest_ms,
             "newest_pending_end_ms": row[10],
             "uploading_start_ms": row[11],
             "last_acked_end_ms": row[12],
@@ -1046,6 +1283,26 @@ class AsyncIngestManager:
             "app_version": row[22],
             "app_build": row[23],
         }
+
+    def get_phone_sync(self, device: Optional[str] = None) -> Optional[dict[str, Any]]:
+        cols = (
+            "device, schema_version, status_epoch, status_seq, observed_ms, reported_ms, progress_reported_ms, "
+            "pending_chunks, pending_ms, oldest_pending_start_ms, newest_pending_end_ms, "
+            "uploading_start_ms, last_acked_end_ms, last_audio_packet_ms, last_persisted_end_ms, "
+            "recording_state, pendant_link, pendant_battery, storage_error, failed_chunks, "
+            "track_pending, location_state, app_version, app_build, "
+            "full_status_epoch, full_status_seq, full_observed_ms, offset_jump_flagged, "
+            "progress_epoch, progress_seq, progress_pending_chunks, progress_pending_ms, progress_oldest_pending_start_ms "
+        )
+        if device is not None:
+            row = self.conn.execute(f"select {cols} from client_sync_status where device=?", (device,)).fetchone()
+        else:
+            row = self.conn.execute(
+                f"select {cols} from client_sync_status order by reported_ms desc, progress_reported_ms desc limit 1"
+            ).fetchone()
+        if not row:
+            return None
+        return self._row_to_phone_sync(row, int(time.time() * 1000))
 
     # ---------- Queue & coordination queries ----------
 
@@ -1108,9 +1365,24 @@ class AsyncIngestManager:
             ).fetchone()
         return row is not None
 
+    def has_failed_overlap(self, a_ms: int, b_ms: int, device: Optional[str] = None) -> bool:
+        """P1-05: Check if a permanent failed chunk overlaps [a_ms, b_ms) so isolated failure gaps never stall later days."""
+        if device is not None:
+            row = self.conn.execute(
+                "select 1 from chunk_queue where device=? and state='failed' and end_ms>? and start_ms<? limit 1",
+                (device, a_ms, b_ms),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "select 1 from chunk_queue where state='failed' and end_ms>? and start_ms<? limit 1",
+                (a_ms, b_ms),
+            ).fetchone()
+        return row is not None
+
     def finalizable_until_ms(self, device: str) -> Optional[int]:
+        """P1-05: Only active non-failed queue rows & live session cap tail finalization; failed chunks are isolated per-segment."""
         row = self.conn.execute(
-            "select min(start_ms) from chunk_queue where device=?",
+            "select min(start_ms) from chunk_queue where device=? and state in ('pending','processing','buffered')",
             (device,),
         ).fetchone()
         bounds = []
@@ -1121,17 +1393,333 @@ class AsyncIngestManager:
             bounds.append(self._get_safe_end_ms(device))
         return min(bounds) if bounds else None
 
+    def _has_in_flight_session_overlap(self, device: str, from_ms: int, to_ms: int) -> bool:
+        """P0-03: Convert _session_owned_spans (start_ms, vad_start_sample, vad_end_sample) + committed_samples to real uncommitted ms."""
+        rate = int(getattr(self.srv, "RATE", 16000)) or 16000
+        spans = list(self._session_owned_spans.get(device) or [])
+        if spans:
+            starts = [int(s[0]) for s in spans]
+            marks = ",".join("?" * len(starts))
+            comm_map = {
+                int(r[0]): (int(r[1]), int(r[2] or 0))
+                for r in self.conn.execute(
+                    f"select start_ms, end_ms, committed_samples from chunk_queue where device=? and start_ms in ({marks})",
+                    (device, *starts),
+                ).fetchall()
+            }
+            for chunk_start_ms, v_start, v_end in spans:
+                c_end, c_comm = comm_map.get(int(chunk_start_ms), (int(chunk_start_ms) + max(0, int(v_end) - int(v_start)) * 1000 // rate, 0))
+                uncommitted_start_ms = int(chunk_start_ms) + (c_comm * 1000 // rate)
+                uncommitted_end_ms = max(uncommitted_start_ms, c_end)
+                if uncommitted_end_ms > from_ms and uncommitted_start_ms < to_ms:
+                    return True
+            return False
+        ses = self.srv.SESSIONS.get(device)
+        if ses is not None and ses.end_ms is not None:
+            safe_end = self._get_safe_end_ms(device)
+            if int(ses.end_ms) > from_ms and safe_end < to_ms:
+                return True
+        return False
+
+    @staticmethod
+    def _server_hard_fallback_eligible(stage: str, date_str: str, from_ms: int, to_ms: int, cur_now_ms: int) -> bool:
+        """P0-01: Server-authoritative wall-clock eligibility strictly derived from [from_ms, to_ms) interval date."""
+        if not stage:
+            return False
+        start_d = datetime.datetime.fromtimestamp(from_ms / 1000).astimezone().date().isoformat()
+        end_d = datetime.datetime.fromtimestamp(max(from_ms, to_ms - 1) / 1000).astimezone().date().isoformat()
+        if start_d != end_d:
+            return False
+        # Caller CANNOT spoof a historical date for a current-day interval!
+        if date_str and date_str != start_d:
+            return False
+        now_dt = datetime.datetime.fromtimestamp(cur_now_ms / 1000).astimezone()
+        today_iso = now_dt.date().isoformat()
+        if start_d < today_iso:
+            return True
+        if start_d > today_iso:
+            return False
+        hm = (now_dt.hour, now_dt.minute)
+        if stage == "work_base":
+            return hm >= (21, 0)
+        if stage == "evening_base":
+            return hm >= (22, 20)
+        if stage == "late_delta":
+            return hm >= (23, 45)
+        if stage == "correction_delta":
+            return to_ms <= cur_now_ms - 600_000
+        return False
+
+    def get_interval_readiness(
+        self,
+        from_ms: int,
+        to_ms: int,
+        *,
+        asr_ok: bool,
+        rebuild_running: bool,
+        device: Optional[str] = None,
+        now_ms: Optional[int] = None,
+        hard_fallback: bool = False,
+        stage: str = "",
+        date_str: str = "",
+        enforce_server_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """Phase 1B v2.11 interval readiness gate (event-loop synchronous indexed snapshot with rev_ver check)."""
+        cur_now = int(now_ms if now_ms is not None else time.time() * 1000)
+        if enforce_server_fallback or (stage and date_str):
+            eff_hard_fallback = self._server_hard_fallback_eligible(stage, date_str, from_ms, to_ms, cur_now)
+        else:
+            eff_hard_fallback = bool(hard_fallback)
+
+        def _snapshot() -> tuple[str, dict[str, Any]]:
+            rv1 = self.conn.execute("select val from ingest_meta where key='rev_ver'").fetchone()
+            rev_before = str(rv1[0]) if rv1 else "0"
+
+            if device is not None:
+                devices = [device]
+            else:
+                dev_set: set[str] = set()
+                for sql, params in (
+                    ("select distinct device from chunks where end_ms>? and start_ms<?", (from_ms, to_ms)),
+                    ("select distinct device from chunk_queue where end_ms>? and start_ms<?", (from_ms, to_ms)),
+                    ("select distinct device from utt where start_ms>=? and start_ms<?", (from_ms, to_ms)),
+                ):
+                    for (d,) in self.conn.execute(sql, params).fetchall():
+                        if d:
+                            dev_set.add(str(d))
+                # Prefer explicitly bound active capture devices so retired test devices never permanently block readiness!
+                bound_active: set[str] = set()
+                try:
+                    for (bd,) in self.conn.execute(
+                        "select distinct bound_client_device from devices where revoked=0 and role='capture' and bound_client_device is not null"
+                    ).fetchall():
+                        if bd:
+                            bound_active.add(str(bd))
+                except sqlite3.OperationalError:
+                    pass
+                if bound_active:
+                    dev_set.update(bound_active)
+                else:
+                    for (d,) in self.conn.execute("select distinct device from client_sync_status").fetchall():
+                        if d:
+                            dev_set.add(str(d))
+                devices = sorted(dev_set)
+
+            tot_q_pending = 0
+            tot_q_failed = 0
+            tot_drafts = 0
+            tot_sentences = 0
+            tot_pending_ms = 0
+            any_inflight_overlap = False
+            all_mac_ready = asr_ok and (not rebuild_running)
+            all_phone_queue_ready = bool(devices)
+            all_track_ready = bool(devices)
+            all_confirmed_tail = bool(devices)
+            blocking_reasons: list[str] = []
+            if not asr_ok:
+                blocking_reasons.append("asr_down")
+            if rebuild_running:
+                blocking_reasons.append("rebuild_running")
+            if not devices:
+                blocking_reasons.append("no_registered_devices")
+
+            per_device: list[dict[str, Any]] = []
+            for dev in devices:
+                d_reasons: list[str] = []
+                qrow = self.conn.execute(
+                    "select "
+                    "coalesce(sum(state in ('pending','processing','buffered')), 0), "
+                    "coalesce(sum(state='failed'), 0), "
+                    "coalesce(sum(case when state in ('pending','processing','buffered') then max(0, min(end_ms, ?)-max(start_ms, ?)) else 0 end), 0) "
+                    "from chunk_queue where device=? and end_ms>? and start_ms<?",
+                    (to_ms, from_ms, dev, from_ms, to_ms),
+                ).fetchone()
+                q_pend, q_fail, q_pend_ms = int(qrow[0] or 0), int(qrow[1] or 0), int(qrow[2] or 0)
+                urow = self.conn.execute(
+                    "select count(*), coalesce(sum(pass=1), 0) from utt where device=? and start_ms>=? and start_ms<?",
+                    (dev, from_ms, to_ms),
+                ).fetchone()
+                sents, drafts = int(urow[0] or 0), int(urow[1] or 0)
+                inflight_ov = self._has_in_flight_session_overlap(dev, from_ms, to_ms)
+
+                tot_q_pending += q_pend
+                tot_q_failed += q_fail
+                tot_drafts += drafts
+                tot_sentences += sents
+                tot_pending_ms += q_pend_ms
+                any_inflight_overlap = any_inflight_overlap or inflight_ov
+
+                if q_pend > 0:
+                    d_reasons.append("queue_pending")
+                if q_fail > 0:
+                    d_reasons.append("queue_failed")
+                if drafts > 0:
+                    d_reasons.append("drafts_pending")
+                if inflight_ov:
+                    d_reasons.append("in_flight_session_overlap")
+                d_mac_ready = asr_ok and (not rebuild_running) and q_pend == 0 and q_fail == 0 and drafts == 0 and (not inflight_ov)
+                all_mac_ready = all_mac_ready and d_mac_ready
+
+                # Phone sync check
+                ps = self.get_phone_sync(dev)
+                d_phone_queue_ready = False
+                d_track_ready = False
+                d_tail_conf = "provisional_tail"
+                d_phone_proof = "none"
+
+                # Check persisted coverage (only populated by future schema_version >= 2!)
+                day_str = datetime.datetime.fromtimestamp(from_ms / 1000).date().isoformat()
+                cov = self.conn.execute(
+                    "select covered_until_ms from client_confirmed_coverage where device=? and day_str=?",
+                    (dev, day_str),
+                ).fetchone()
+                has_persisted_cov = bool(cov and int(cov[0] or 0) >= to_ms)
+
+                if ps is None:
+                    if has_persisted_cov:
+                        d_phone_queue_ready = True
+                        d_track_ready = True
+                        d_tail_conf = "confirmed_complete"
+                        d_phone_proof = "persisted_coverage"
+                    else:
+                        d_reasons.append("phone_never_reported")
+                else:
+                    if int(ps.get("pending_ms") or 0) > 0:
+                        old_p = ps.get("oldest_pending_start_ms")
+                        if old_p is None or int(old_p) < to_ms:
+                            tot_pending_ms += int(ps.get("pending_ms") or 0)
+                    if ps.get("clock_untrusted") or ps.get("freshness") == "untrusted":
+                        d_reasons.append("phone_clock_untrusted")
+                    elif ps.get("freshness") != "fresh":
+                        if has_persisted_cov:
+                            d_phone_queue_ready = True
+                            d_track_ready = True
+                            d_tail_conf = "confirmed_complete"
+                            d_phone_proof = "persisted_coverage"
+                        else:
+                            d_reasons.append("phone_offline_or_stale")
+                    else:
+                        # P0-02: Readiness MUST use independent full-heartbeat fields, NEVER header-merged progress!
+                        sv = int(ps.get("schema_version") or 0)
+                        rec_st = str(ps.get("recording_state") or "unknown")
+                        lnk_st = str(ps.get("pendant_link") or "unknown")
+                        p_chunks = int(ps.get("full_pending_chunks") or 0)
+                        p_oldest = ps.get("full_oldest_pending_start_ms")
+                        f_obs = int(ps.get("full_observed_ms") or 0)
+                        rep_ms = int(ps.get("reported_ms") or 0)
+                        if sv != 1 or not ps.get("status_epoch") or f_obs <= 0:
+                            d_reasons.append("phone_status_unsupported_schema" if sv != 1 else "phone_status_incomplete")
+                        if ps.get("storage_error"):
+                            d_reasons.append("phone_storage_error")
+                        if int(ps.get("failed_chunks") or 0) > 0:
+                            d_reasons.append("phone_failed_chunks")
+                        if rec_st not in _READY_RECORDING_STATES:
+                            d_reasons.append(f"phone_recording_{rec_st}")
+                        if lnk_st not in _READY_PENDANT_LINKS:
+                            d_reasons.append("phone_link_unknown")
+                        if ps.get("progress_epoch_mismatch"):
+                            d_reasons.append("phone_progress_epoch_mismatch")
+                        if (p_chunks > 0 and p_oldest is None) or (p_chunks == 0 and p_oldest is not None):
+                            d_reasons.append("phone_status_inconsistent")
+                        if min(f_obs, rep_ms) < to_ms + MAX_CLOCK_SKEW_MS + CLOCK_SAFETY_MARGIN_MS:
+                            d_reasons.append("phone_observed_before_interval_end")
+                        if p_chunks > 0 and (p_oldest is None or int(p_oldest) < to_ms):
+                            d_reasons.append("phone_pending_in_interval")
+
+                        has_post_chunk = (
+                            self.conn.execute(
+                                "select 1 from chunks where device=? and start_ms>=? limit 1",
+                                (dev, to_ms),
+                            ).fetchone()
+                            is not None
+                        )
+                        # P0-01 / P0-02: Hard provisional tail gate! Must have post-interval chunk OR (server-verified hard_fallback and sentences > 0)
+                        tail_allowed = has_post_chunk or (eff_hard_fallback and sents > 0)
+                        if not tail_allowed:
+                            d_reasons.append("phone_tail_uncertain")
+
+                        d_track_ready = int(ps.get("track_pending") or 0) == 0
+                        if not d_track_ready:
+                            d_reasons.append("phone_track_pending")
+
+                        hard_phone_blocks = [
+                            r for r in d_reasons
+                            if r.startswith("phone_") and r != "phone_track_pending"
+                        ]
+                        if not hard_phone_blocks:
+                            d_phone_queue_ready = True
+                            d_phone_proof = "live_queue_clear_post_chunk" if has_post_chunk else "live_queue_clear_fallback"
+                            # P0-02 v2.11: schema_version==1 (Phase 2A IPA) NEVER claims confirmed_complete!
+                            d_tail_conf = "provisional_tail"
+
+                all_phone_queue_ready = all_phone_queue_ready and d_phone_queue_ready
+                all_track_ready = all_track_ready and d_track_ready
+                all_confirmed_tail = all_confirmed_tail and (d_tail_conf == "confirmed_complete")
+                for r in d_reasons:
+                    if r not in blocking_reasons:
+                        blocking_reasons.append(r)
+
+                per_device.append({
+                    "device": dev,
+                    "mac_ready": d_mac_ready,
+                    "phone_queue_ready": d_phone_queue_ready,
+                    "track_ready": d_track_ready,
+                    "tail_confidence": d_tail_conf,
+                    "phone_proof": d_phone_proof,
+                    "queue_pending": q_pend,
+                    "queue_failed": q_fail,
+                    "drafts": drafts,
+                    "sentences": sents,
+                    "in_flight_session_overlap": inflight_ov,
+                    "blocking_reasons": d_reasons,
+                })
+
+            rv2 = self.conn.execute("select val from ingest_meta where key='rev_ver'").fetchone()
+            rev_after = str(rv2[0]) if rv2 else "0"
+            audio_ready = all_mac_ready and all_phone_queue_ready
+            tail_confidence = "confirmed_complete" if all_confirmed_tail else "provisional_tail"
+            classification_quality = "gps_complete" if all_track_ready else "provisional"
+            return (
+                rev_before == rev_after,
+                {
+                    "from_ms": from_ms,
+                    "to_ms": to_ms,
+                    "rev_ver": rev_after,
+                    "asr_ok": asr_ok,
+                    "rebuild_running": rebuild_running,
+                    "clock_trust": "ntp_assumed",
+                    "queue_pending": tot_q_pending,
+                    "queue_failed": tot_q_failed,
+                    "drafts": tot_drafts,
+                    "sentences": tot_sentences,
+                    "in_flight_session_overlap": any_inflight_overlap,
+                    "mac_ready": all_mac_ready,
+                    "phone_queue_ready": all_phone_queue_ready,
+                    "audio_ready": audio_ready,
+                    "track_ready": all_track_ready,
+                    "classification_quality": classification_quality,
+                    "tail_confidence": tail_confidence,
+                    "interval_ready": audio_ready and all_track_ready,
+                    "pending_audio_min": round(tot_pending_ms / 60_000.0, 1),
+                    "blocking_reasons": blocking_reasons,
+                    "devices": per_device,
+                },
+            )
+
+        consistent, snap = _snapshot()
+        if not consistent:
+            _, snap = _snapshot()
+        return snap
+
     def day_queue_rev(self, a_ms: int, b_ms: int) -> str:
-        rev_row = self.conn.execute("select val from ingest_meta where key='rev_ver'").fetchone()
-        rev_ver = rev_row[0] if rev_row else "0"
         row = self.conn.execute(
             "select count(*), coalesce(sum(state='pending'),0), coalesce(sum(state='processing'),0), "
-            "coalesce(sum(state='buffered'),0), coalesce(sum(state='failed'),0) "
+            "coalesce(sum(state='buffered'),0), coalesce(sum(state='failed'),0), "
+            "coalesce(max(enqueued_ms),0), coalesce(max(end_ms),0), coalesce(sum(attempts),0) "
             "from chunk_queue where end_ms>? and start_ms<?",
             (a_ms, b_ms),
         ).fetchone()
-        counts = ".".join(str(int(x or 0)) for x in row) if row else "0.0.0.0.0"
-        return f"{rev_ver}:{counts}"
+        return ".".join(str(int(x or 0)) for x in row) if row else "0.0.0.0.0.0.0.0"
 
     def status_summary(self) -> dict[str, Any]:
         row = self.conn.execute(
@@ -1361,7 +1949,7 @@ class AsyncIngestManager:
         if candidate_end_ms <= safe_end:
             return
         earlier = self.conn.execute(
-            "select 1 from chunk_queue where device=? and start_ms<? limit 1",
+            "select 1 from chunk_queue where device=? and state in ('pending','processing','buffered') and start_ms<? limit 1",
             (device, candidate_end_ms),
         ).fetchone()
         if earlier is None:

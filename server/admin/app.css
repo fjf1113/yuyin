@@ -339,3 +339,52 @@ tbody tr[onclick], .tbl tbody tr { cursor: default; }
   .two { grid-template-columns: 1fr; }
   .page h1 { font-size: 23px; }
 }
+
+
+/* Molo Phase 1B 复盘与经验审批（移动端自适应） */
+.molo-rev { max-width: 860px; }
+.molo-segs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.molo-seg { border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 8px 14px; border-radius: 999px; font-size: 14px; cursor: pointer; }
+.molo-seg.small { padding: 6px 12px; font-size: 13px; }
+.molo-seg.on { background: var(--accent, #2563eb); color: #fff; border-color: transparent; font-weight: 600; }
+.molo-typebar { background: var(--soft); padding: 6px; border-radius: 14px; gap: 6px; margin-bottom: 14px; }
+.molo-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 10px 0; }
+.molo-form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--sub); }
+.molo-form-row { margin: 8px 0; }
+.molo-inp { width: 100%; box-sizing: border-box; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 9px; padding: 8px 10px; font-size: 13.5px; font-family: inherit; }
+.molo-inp:focus { outline: none; border-color: var(--accent, #2563eb); }
+.molo-quota { font-size: 12px; margin: 0 0 12px; }
+.molo-toast { background: rgba(37, 99, 235, 0.12); color: var(--ink); border: 1px solid rgba(37, 99, 235, 0.35); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
+.molo-chips { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 12px; -webkit-overflow-scrolling: touch; }
+.molo-chip { flex: 0 0 auto; border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 6px 12px; border-radius: 999px; font-size: 13px; cursor: pointer; }
+.molo-chip.on { background: var(--ink); color: var(--bg); border-color: transparent; font-weight: 600; }
+.molo-stage { margin-bottom: 14px; padding: 14px 16px; }
+.molo-stage h3 { margin: 0 0 8px; font-size: 16px; }
+.molo-stage h4 { margin: 12px 0 6px; font-size: 14px; opacity: 0.88; }
+.molo-stage-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.molo-lead { font-weight: 600; line-height: 1.55; margin: 6px 0 10px; }
+.molo-ul { margin: 4px 0 8px; padding-left: 18px; line-height: 1.6; }
+.molo-ul li { margin-bottom: 4px; }
+.molo-so { margin-top: 12px; padding: 12px; border-radius: 10px; background: rgba(124, 58, 237, 0.08); border: 1px solid rgba(124, 58, 237, 0.22); }
+.molo-so-hd { font-weight: 700; font-size: 13px; margin-bottom: 8px; color: #7c3aed; }
+.molo-phrase, .molo-coach { margin: 6px 0; padding: 8px 10px; border-radius: 8px; background: rgba(127, 127, 127, 0.06); font-size: 13px; line-height: 1.5; }
+.molo-takeaway { margin-top: 8px; font-weight: 600; font-size: 13px; }
+.molo-todo { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+.molo-todo:first-of-type { border-top: 0; }
+.molo-todo.conflict { background: rgba(245, 158, 11, 0.08); padding: 10px; border-radius: 8px; }
+.molo-todo-main { flex: 1; min-width: 0; }
+.molo-todo-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; font-size: 12px; }
+.molo-todo-title { font-weight: 600; font-size: 14px; margin-bottom: 3px; }
+.molo-quote { font-size: 12px; line-height: 1.45; }
+.molo-todo-acts, .molo-btn-row { display: flex; gap: 8px; flex-shrink: 0; margin-top: 4px; }
+.molo-act { padding: 7px 12px; font-size: 13px; border-radius: 8px; }
+.molo-act.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+.molo-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: rgba(127, 127, 127, 0.16); }
+.molo-pill.good { background: rgba(16, 185, 129, 0.18); color: #059669; }
+.molo-pill.warn, .molo-warn { color: #d97706; }
+.molo-pill.warn { background: rgba(245, 158, 11, 0.18); }
+@media (max-width: 640px) {
+  .molo-todo { flex-direction: column; }
+  .molo-todo-acts { width: 100%; }
+  .molo-act { flex: 1; }
+}

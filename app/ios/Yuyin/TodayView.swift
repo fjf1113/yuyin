@@ -276,19 +276,24 @@ struct SceneLinesV5: View {
     @State private var loading = false
     @State private var saved: Set<Int> = []
     @State private var toast: String?
+    @State private var claimLine: Line?
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("原话").font(.system(size: 13, weight: .semibold)).foregroundStyle(V5.sub)
                 Spacer()
-                Text("点 ＋ 摘进灵感库").font(.system(size: 11.5)).foregroundStyle(V5.faint)
+                Text("点说话人录声纹 · 点 ＋ 摘灵感").font(.system(size: 11)).foregroundStyle(V5.faint)
             }.padding(.bottom, 8)
             if lines.isEmpty && !loading { Text("这段没有听得清的话").font(.system(size: 13.5)).foregroundStyle(V5.faint).padding(.vertical, 8) }
             ForEach(lines.filter { $0.hide != true }) { l in
                 HStack(alignment: .top, spacing: 8) {
                     Text(clock(l.t)).font(.system(size: 11).monospacedDigit()).foregroundStyle(V5.faint).frame(width: 38, alignment: .leading).padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(l.who == "me" ? "我" : "别人").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(l.who == "me" ? V5.accent : V5.faint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Button {
+                            if l.who != "me" { claimLine = l }
+                        } label: {
+                            WhoTag(who: l.who ?? "other")
+                        }.buttonStyle(.plain)
                         Text(l.text).font(.system(size: 14)).foregroundStyle(l.low == true ? V5.sub : V5.ink).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 4)
@@ -308,7 +313,14 @@ struct SceneLinesV5: View {
         .overlay(alignment: .top) {
             if let t = toast { Text(t).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white).padding(.horizontal, 12).padding(.vertical, 7).background(V5.ink.opacity(0.85), in: Capsule()).offset(y: -14) }
         }
-        .task { if lines.isEmpty { await more() } }
+        .task { if lines.isEmpty { await more() }; await MoloPersonaStore.shared.refresh() }
+        .sheet(item: $claimLine) { line in
+            MoloSpeakerClaimSheet(lineId: line.id, lineText: line.text) { sid in
+                if let idx = lines.firstIndex(where: { $0.id == line.id }) {
+                    lines[idx].who = sid
+                }
+            }.presentationDetents([.medium, .large])
+        }
     }
     private func more() async {
         loading = true
