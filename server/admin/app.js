@@ -1062,6 +1062,7 @@
   let reviewSelectedDate = null;
   let reviewToast = '';
   let reviewEditingCardId = null;
+  let reviewEditingSpeaker = null;
   let reviewJobPollTimer = null;
 
   const genIdem = prefix => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -1523,11 +1524,13 @@
 
     const renderSpeakersSection = () => {
       const personas = speakersData.personas || [];
-      const nameInp = h('input', { class: 'molo-inp', placeholder: '称呼（如：女朋友、陶总、杨工）' });
-      const idInp = h('input', { class: 'molo-inp', placeholder: '英文ID（选填，如 gf / boss_tao）' });
-      const relSel = h('select', { class: 'molo-inp' }, SPEAKER_RELS.map(([k, l]) => h('option', { value: k }, l)));
-      const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '人物画像：性格特点、沟通偏好、关系背景（如：看重结论先行与数据价值 / 下班累了先共情别讲道理）' });
-      const addBtn = h('button', { class: 'btn molo-act' }, '保存人物画像');
+      const ed = reviewEditingSpeaker;
+      const nameInp = h('input', { class: 'molo-inp', value: ed ? (ed.display_name || '') : '', placeholder: '称呼（如：女朋友、陶总、杨工）' });
+      const idInp = h('input', { class: 'molo-inp', value: ed ? (ed.speaker_id || '') : '', disabled: !!ed, placeholder: '英文ID（选填，如 gf / boss_tao）' });
+      const relSel = h('select', { class: 'molo-inp' }, SPEAKER_RELS.map(([k, l]) => h('option', { value: k, selected: ed ? ed.relation === k : false }, l)));
+      const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '人物画像：性格特点、沟通偏好、关系背景（如：看重结论先行与数据价值 / 下班累了先共情别讲道理）' }, ed ? (ed.persona_note || '') : '');
+      const addBtn = h('button', { class: 'btn molo-act' }, ed ? '保存修改' : '保存人物画像');
+      const cancelEditBtn = ed ? h('button', { class: 'btn molo-act ghost', onclick: () => { reviewEditingSpeaker = null; reviewsView(reviewSelectedDate); } }, '取消编辑') : null;
       addBtn.onclick = async () => {
         if (!nameInp.value.trim()) { reviewToast = '请填写人物称呼'; return reviewsView(reviewSelectedDate); }
         addBtn.disabled = true;
@@ -1535,34 +1538,39 @@
           await api('/v1/molo/speakers', {
             method: 'POST',
             body: {
-              speaker_id: idInp.value.trim(),
+              speaker_id: ed ? ed.speaker_id : idInp.value.trim(),
               display_name: nameInp.value.trim(),
               relation: relSel.value,
               persona_note: noteInp.value.trim(),
             },
           });
+          reviewEditingSpeaker = null;
+          window.__moloPersonasLoaded = false;
           reviewToast = `已保存「${nameInp.value.trim()}」的人物画像，复盘时将自动带入参考！`;
         } catch (e) { reviewToast = '保存失败：' + e.message; }
         reviewsView(reviewSelectedDate);
       };
       return h('div', {},
         h('div', { class: 'card molo-stage' },
-          h('h3', {}, '新增 / 更新关键人物画像'),
+          h('h3', {}, ed ? `正在编辑人物：${ed.display_name}` : '新增 / 更新关键人物画像'),
           h('div', { class: 'molo-form-grid' },
             h('label', {}, '称呼', nameInp),
             h('label', {}, '关系', relSel),
             h('label', {}, 'ID（选填）', idInp)),
           h('div', { class: 'molo-form-row' }, noteInp),
-          h('div', { class: 'molo-btn-row' }, addBtn)),
+          h('div', { class: 'molo-btn-row' }, addBtn, cancelEditBtn)),
         h('div', { class: 'card molo-stage' },
           h('h3', {}, `已配置的人物与声纹库（${personas.length}）`),
           personas.length
             ? h('div', {}, ...personas.map(p => {
+                const editBtn = p.speaker_id !== 'me' ? h('button', { class: 'btn molo-act ghost', onclick: () => { reviewEditingSpeaker = p; reviewsView(reviewSelectedDate); } }, '编辑') : null;
                 const delBtn = p.speaker_id !== 'me' ? h('button', { class: 'btn molo-act ghost' }, '删除') : null;
                 if (delBtn) delBtn.onclick = async () => {
                   delBtn.disabled = true;
                   try {
                     await api('/v1/molo/speakers/delete', { method: 'POST', body: { speaker_id: p.speaker_id } });
+                    if (reviewEditingSpeaker?.speaker_id === p.speaker_id) reviewEditingSpeaker = null;
+                    window.__moloPersonasLoaded = false;
                     reviewToast = `已删除人物「${p.display_name}」`;
                   } catch (e) { reviewToast = '删除失败：' + e.message; }
                   reviewsView(reviewSelectedDate);
@@ -1574,13 +1582,13 @@
                       h('span', { class: 'muted' }, `${SPEAKER_REL_MAP[p.relation] || p.relation} · id: ${p.speaker_id}`)),
                     h('div', { class: 'molo-todo-title' }, p.display_name),
                     p.persona_note ? h('div', { class: 'muted molo-quote' }, p.persona_note) : null),
-                  h('div', { class: 'molo-todo-acts' }, delBtn));
+                  h('div', { class: 'molo-todo-acts' }, editBtn, delBtn));
               }))
             : h('p', { class: 'muted' }, '暂无人物画像。添加伴侣、领导或核心同事后，AI 复盘会结合其画像给出更贴合情境的沟通建议。')));
     };
 
     const q = listData.quotas || {};
-    const qLine = `今日配额：Codex 逻辑 ${q.codex?.logical_used || 0}/5（物理 ${q.codex?.physical_attempted || 0}/24） · Gemini 逻辑 ${q.gemini?.logical_used || 0}/5（物理 ${q.gemini?.physical_attempted || 0}/16）`;
+    const qLine = `今日配额：Codex 逻辑 ${q.codex?.logical_used || 0}/10（物理 ${q.codex?.physical_attempted || 0}/40） · Gemini 逻辑 ${q.gemini?.logical_used || 0}/10（物理 ${q.gemini?.physical_attempted || 0}/30）`;
     const recentFailed = jobs.filter(j => j.status === 'failed' && j.finished_ms && (Date.now() - j.finished_ms) < 600000);
     const jobBanner = runningJobs.length
       ? h('div', { class: 'molo-toast' }, `⏳ 后台任务运行中：${runningJobs.map(j => j.label).join('、')}（完成后将自动刷新）`)
